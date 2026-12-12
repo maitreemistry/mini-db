@@ -1,0 +1,22 @@
+# Binaries (go build on Windows produces minidb.exe)
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/minidb
+
+# Test and coverage output
+*.test
+*.out
+coverage.html
+
+# Database files created while running or testing
+*.db
+*.db-wal
+
+# Editor / OS clutter
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
