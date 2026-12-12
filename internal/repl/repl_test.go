@@ -1,0 +1,215 @@
+package repl
+
+import (
+	"strings"
+	"testing"
+
+	"minidb/internal/exec"
+)
+
+// run feeds input to the REPL and returns everything it printed.
+func run(t *testing.T, input string) string {
+	t.Helper()
+	var out strings.Builder
+	if err := Run(strings.NewReader(input), &out, exec.NewTable()); err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+	return out.String()
+}
+
+// session builds the expected output: a prompt before each command's output.
+// Pass "" as the last part when input ends with .exit (nothing follows the
+// final prompt) or "\n" when input just ends (Run finishes the line).
+func session(parts ...string) string {
+	return Prompt + strings.Join(parts, Prompt)
+}
+
+func TestREPL(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "insert then select",
+			input: "insert 1 alice alice@example.com\nselect\n.exit\n",
+			want:  session("Inserted 1 row.\n", "(1, alice, alice@example.com)\n(1 row)\n", ""),
+		},
+		{
+			name:  "select keeps insertion order",
+			input: "insert 2 b b@x\ninsert 1 a a@x\nselect\n.exit\n",
+			want:  session("Inserted 1 row.\n", "Inserted 1 row.\n", "(2, b, b@x)\n(1, a, a@x)\n(2 rows)\n", ""),
+		},
+		{
+			name:  "select on empty table",
+			input: "select\n.exit\n",
+			want:  session("(0 rows)\n", ""),
+		},
+		{
+			name:  "end of input without .exit",
+			input: "select\n",
+			want:  session("(0 rows)\n", "\n"),
+		},
+		{
+			name:  "empty input",
+			input: "",
+			want:  session("\n"),
+		},
+		{
+			name:  "nothing runs after .exit",
+			input: ".exit\ninsert 1 a b\n",
+			want:  session(""),
+		},
+		{
+			name:  "blank lines are skipped",
+			input: "\n   \nselect\n.exit\n",
+			want:  session("", "", "(0 rows)\n", ""),
+		},
+		{
+			name:  "help",
+			input: ".help\n.exit\n",
+			want:  session(helpText, ""),
+		},
+		{
+			name:  "surrounding spaces and tabs are ignored",
+			input: "  insert   1 \t a   a@x  \n  select \n  .exit  \n",
+			want:  session("Inserted 1 row.\n", "(1, a, a@x)\n(1 row)\n", ""),
+		},
+		{
+			name:  "string lengths at max are accepted",
+			input: "insert 1 " + strings.Repeat("u", 32) + " " + strings.Repeat("e", 255) + "\nselect\n.exit\n",
+			want: session("Inserted 1 row.\n",
+				"(1, "+strings.Repeat("u", 32)+", "+strings.Repeat("e", 255)+")\n(1 row)\n", ""),
+		},
+		{
+			name:  "username one byte over max is rejected",
+			input: "insert 1 " + strings.Repeat("u", 33) + " e\nselect\n.exit\n",
+			want:  session("Error: username is 33 bytes, max 32: text too long\n", "(0 rows)\n", ""),
+		},
+		{
+			name:  "email one byte over max is rejected",
+			input: "insert 1 u " + strings.Repeat("e", 256) + "\nselect\n.exit\n",
+			want:  session("Error: email is 256 bytes, max 255: text too long\n", "(0 rows)\n", ""),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := run(t, tt.input); got != tt.want {
+				t.Errorf("output mismatch\ninput: %q\n got: %q\nwant: %q", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestInsertID(t *testing.T) {
+	tests := []struct {
+		id      string
+		wantErr bool
+	}{
+		{"0", false},
+		{"42", false},
+		{"-5", false},
+		{"+7", false},
+		{"2147483647", false},  // max int32
+		{"-2147483648", false}, // min int32
+		{"2147483648", true},   // max int32 + 1
+		{"-2147483649", true},  // min int32 - 1
+		{"3000000000", true},
+		{"abc", true},
+		{"1.5", true},
+		{"0x10", true},
+		{"12abc", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.id, func(t *testing.T) {
+			got := run(t, "insert "+tt.id+" user u@x\nselect\n.exit\n")
+			var want string
+			if tt.wantErr {
+				want = session(
+					`Error: invalid id "`+tt.id+`": must be an integer from -2147483648 to 2147483647`+"\n",
+					"(0 rows)\n", "")
+			} else {
+				// Printing goes through int32, so "+7" comes back as "7".
+				id := strings.TrimPrefix(tt.id, "+")
+				want = session("Inserted 1 row.\n", "("+id+", user, u@x)\n(1 row)\n", "")
+			}
+			if got != want {
+				t.Errorf("\n got: %q\nwant: %q", got, want)
+			}
+		})
+	}
+}
+
+// Errors are printed and the loop keeps going: each case is followed by a
+// working insert and select to prove the REPL is still running.
+func TestErrorsKeepREPLRunning(t *testing.T) {
+	tests := []struct {
+		name    string
+		command string
+		wantErr string
+	}{
+		{"unknown command", "foo", `Error: unrecognized command "foo"`},
+		{"unknown command with args", "update 1 a b", `Error: unrecognized command "update"`},
+		{"commands are case-sensitive", "SELECT", `Error: unrecognized command "SELECT"`},
+		{"unknown meta command", ".tables", `Error: unrecognized meta command ".tables"`},
+		{"insert with too few args", "insert 1 alice", "Error: usage: insert <id> <username> <email>"},
+		{"insert with too many args", "insert 1 a b c", "Error: usage: insert <id> <username> <email>"},
+		{"insert with no args", "insert", "Error: usage: insert <id> <username> <email>"},
+		{"select with args", "select *", "Error: usage: select"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := run(t, tt.command+"\ninsert 1 a a@x\nselect\n.exit\n")
+			want := session(tt.wantErr+"\n", "Inserted 1 row.\n", "(1, a, a@x)\n(1 row)\n", "")
+			if got != want {
+				t.Errorf("\n got: %q\nwant: %q", got, want)
+			}
+		})
+	}
+}
+
+func TestWindowsLineEndings(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			// The email is the last field on the line, so a leftover '\r'
+			// would end up stored in it and printed.
+			name:  "CRLF on every line",
+			input: "insert 1 alice alice@example.com\r\nselect\r\n.exit\r\n",
+			want:  session("Inserted 1 row.\n", "(1, alice, alice@example.com)\n(1 row)\n", ""),
+		},
+		{
+			name:  "CRLF with no final newline",
+			input: "insert 1 a a@x\r\nselect",
+			want:  session("Inserted 1 row.\n", "(1, a, a@x)\n(1 row)\n", "\n"),
+		},
+		{
+			name:  "meta commands with CRLF",
+			input: ".help\r\n.exit\r\n",
+			want:  session(helpText, ""),
+		},
+		{
+			name:  "email at max length with CRLF",
+			input: "insert 1 u " + strings.Repeat("e", 255) + "\r\nselect\r\n.exit\r\n",
+			want:  session("Inserted 1 row.\n", "(1, u, "+strings.Repeat("e", 255)+")\n(1 row)\n", ""),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := run(t, tt.input); got != tt.want {
+				t.Errorf("\n got: %q\nwant: %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestLineTooLong(t *testing.T) {
+	input := "insert 1 a " + strings.Repeat("e", maxLineBytes) + "\n"
+	var out strings.Builder
+	if err := Run(strings.NewReader(input), &out, exec.NewTable()); err == nil {
+		t.Fatal("Run with an over-long line: want an error, got nil")
+	}
+}

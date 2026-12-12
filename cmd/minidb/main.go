@@ -4,6 +4,9 @@ package main
 import (
 	"fmt"
 	"os"
+
+	"minidb/internal/exec"
+	"minidb/internal/repl"
 )
 
 func main() {
@@ -12,7 +15,12 @@ func main() {
 		fmt.Fprintln(os.Stderr, "usage: minidb <database file>")
 		os.Exit(1)
 	}
-	// The REPL is added in phase 1.
+	// Phase 1 keeps rows in memory, so the database file isn't opened yet.
+	// Phase 2 opens it with the pager.
+	if err := repl.Run(os.Stdin, os.Stdout, exec.NewTable()); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
 }
 
 // banner returns the greeting printed when the program starts.
