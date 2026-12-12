@@ -82,7 +82,10 @@ func execute(line string, out io.Writer, table *exec.Table) error {
 		if len(fields) != 1 {
 			return fmt.Errorf("usage: select")
 		}
-		rows := table.Rows()
+		rows, err := table.Rows()
+		if err != nil {
+			return err
+		}
 		for _, r := range rows {
 			fmt.Fprintln(out, r)
 		}

@@ -1,17 +1,35 @@
 package repl
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"minidb/internal/exec"
 )
 
+// newTable opens a table on a fresh file in the test's temp directory and
+// closes it when the test ends (before the directory is removed, which
+// matters on Windows).
+func newTable(t *testing.T) *exec.Table {
+	t.Helper()
+	tbl, err := exec.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open table: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := tbl.Close(); err != nil {
+			t.Errorf("close table: %v", err)
+		}
+	})
+	return tbl
+}
+
 // run feeds input to the REPL and returns everything it printed.
 func run(t *testing.T, input string) string {
 	t.Helper()
 	var out strings.Builder
-	if err := Run(strings.NewReader(input), &out, exec.NewTable()); err != nil {
+	if err := Run(strings.NewReader(input), &out, newTable(t)); err != nil {
 		t.Fatalf("Run returned error: %v", err)
 	}
 	return out.String()
@@ -209,7 +227,7 @@ func TestWindowsLineEndings(t *testing.T) {
 func TestLineTooLong(t *testing.T) {
 	input := "insert 1 a " + strings.Repeat("e", maxLineBytes) + "\n"
 	var out strings.Builder
-	if err := Run(strings.NewReader(input), &out, exec.NewTable()); err == nil {
+	if err := Run(strings.NewReader(input), &out, newTable(t)); err == nil {
 		t.Fatal("Run with an over-long line: want an error, got nil")
 	}
 }
