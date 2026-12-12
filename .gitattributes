@@ -1,0 +1,5 @@
+# Keep LF in the repo and working tree so gofmt is happy on Windows
+* text=auto eol=lf
+*.db binary
+*.db-wal binary
+*.exe binary
