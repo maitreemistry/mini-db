@@ -42,9 +42,9 @@ The project is built in eight phases. Each phase starts only after every test in
 |---|---|---|
 | 1 | REPL and an in-memory table | done |
 | 2 | Pager: 4096-byte pages, a page cache, data saved to a file | done |
-| 3 | B+ tree leaf nodes | planned |
-| 4 | Node splitting and internal nodes | planned |
-| 5 | SQL tokenizer and parser | planned |
+| 3 | B+ tree leaf nodes | done |
+| 4 | Node splitting and internal nodes | done |
+| 5 | SQL tokenizer and parser | done |
 | 6 | Catalog and executor (`CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`) | planned |
 | 7 | Transactions with a write-ahead log and crash recovery | planned |
 | 8 | Secondary indexes, `EXPLAIN` and benchmarks | planned |
@@ -59,28 +59,34 @@ go test ./...
 go run ./cmd/minidb test.db
 ```
 
-At this stage the REPL supports a single fixed table (`id`, `username`, `email`):
+At this stage the REPL works on a single fixed table (`id`, `username`, `email`) with simple commands. Rows are stored in a B+ tree keyed by `id`, so `select` returns them in id order:
 
 ```
+minidb> insert 2 bob bob@example.com
+Inserted 1 row.
 minidb> insert 1 alice alice@example.com
 Inserted 1 row.
 minidb> select
 (1, alice, alice@example.com)
-(1 row)
+(2, bob, bob@example.com)
+(2 rows)
 minidb> .exit
 ```
 
-Rows are saved to `test.db` when you exit, and are still there the next time you open the same file. Type `.help` to list the commands.
+Rows are saved to `test.db` when you exit, and are still there the next time you open the same file. `.btree` prints the tree's pages and `.constants` prints the storage layout sizes; `.help` lists every command.
+
+The SQL tokenizer and parser (phase 5) are finished and tested on their own: they turn `CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `DROP TABLE` and `BEGIN` / `COMMIT` / `ROLLBACK` into a syntax tree, and report errors with a line and column. The REPL switches from the simple commands to SQL in phase 6, when the executor arrives.
 
 ## Project layout
 
 ```
 cmd/minidb/          entry point
 internal/repl/       read-eval-print loop and meta commands
-internal/sql/        tokenizer and parser (phase 5)
+internal/sql/        SQL tokenizer and recursive-descent parser
+internal/sql/ast/    syntax tree types
 internal/exec/       row encoding, planner and executor
 internal/catalog/    table and index schemas (phase 6)
-internal/btree/      B+ tree (phases 3-4)
+internal/btree/      B+ tree: nodes, splits, cursor
 internal/storage/    pager and page cache
 internal/txn/        write-ahead log (phase 7)
 ```
