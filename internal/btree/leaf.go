@@ -64,6 +64,10 @@ func (l leaf) nextLeaf() uint32 {
 	return binary.BigEndian.Uint32(l.page[offNextLeaf:])
 }
 
+func (l leaf) setNextLeaf(n uint32) {
+	binary.BigEndian.PutUint32(l.page[offNextLeaf:], n)
+}
+
 // cellOffset returns where cell i starts. Cells have a fixed size, so this
 // is plain arithmetic: no per-cell offset table is needed.
 func (l leaf) cellOffset(i int) int {
@@ -106,4 +110,14 @@ func (l leaf) insertAt(i int, k uint64, v []byte) {
 	binary.BigEndian.PutUint64(l.page[start:], k)
 	copy(l.page[start+KeySize:start+l.cellSize], v)
 	l.setNumCells(n + 1)
+}
+
+// removeAt deletes cell i by shifting cells i+1..n-1 one cell to the left,
+// and zeroes the freed last cell so no stale bytes stay in the page.
+func (l leaf) removeAt(i int) {
+	n := l.numCells()
+	start, end := l.cellOffset(i), l.cellOffset(n)
+	copy(l.page[start:end-l.cellSize], l.page[start+l.cellSize:end])
+	clear(l.page[end-l.cellSize : end])
+	l.setNumCells(n - 1)
 }

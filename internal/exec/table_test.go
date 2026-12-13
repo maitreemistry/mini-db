@@ -3,6 +3,7 @@ package exec
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,12 +60,13 @@ func sortedByID(rows []Row) []Row {
 	return s
 }
 
-// makeRows returns n distinct rows in a scrambled id order, with every
-// third id negative and using max-length strings.
+// makeRows returns n distinct rows with ids 1..n in a shuffled order
+// (fixed seed), every third id negative and using max-length strings.
 func makeRows(n int) []Row {
+	perm := rand.New(rand.NewSource(int64(n))).Perm(n)
 	rows := make([]Row, n)
-	for i := range rows {
-		id := (i*7)%n + 1 // a permutation of 1..n when n isn't a multiple of 7
+	for i, p := range perm {
+		id := p + 1
 		r := Row{ID: int32(id), Username: fmt.Sprintf("user%d", id), Email: fmt.Sprintf("user%d@example.com", id)}
 		if id%3 == 0 {
 			r.ID = int32(-id)
@@ -75,9 +77,6 @@ func makeRows(n int) []Row {
 	}
 	return rows
 }
-
-// maxRows is how many rows fit before the single root leaf is full.
-const maxRows = 13
 
 func TestEmptyTable(t *testing.T) {
 	tbl := mustOpen(t, dbPath(t))
@@ -122,37 +121,29 @@ func TestDuplicateID(t *testing.T) {
 	}
 }
 
-func TestLeafFull(t *testing.T) {
+// More rows than one leaf holds: the tree splits and every row is kept.
+func TestRowsBeyondOneLeaf(t *testing.T) {
 	tbl := mustOpen(t, dbPath(t))
 	defer tbl.Close()
-	rows := makeRows(maxRows)
+	rows := makeRows(14) // one leaf holds 13
 	insertAll(t, tbl, rows)
-	err := tbl.Insert(Row{ID: 1000, Username: "one", Email: "too@many"})
-	if !errors.Is(err, btree.ErrLeafFull) {
-		t.Fatalf("Insert row %d = %v, want btree.ErrLeafFull", maxRows+1, err)
-	}
 	if got := mustRows(t, tbl); !slices.Equal(got, sortedByID(rows)) {
-		t.Errorf("rows changed by the failed insert")
+		t.Errorf("Rows() after the first split differ")
+	}
+	if d, err := tbl.tree.Depth(); err != nil || d != 2 {
+		t.Errorf("Depth() = %d, %v; want 2", d, err)
 	}
 }
 
 // Persistence tests: write, Close, reopen with a new Table, then check.
 func TestPersistence(t *testing.T) {
-	for _, n := range []int{1, 5, maxRows} {
+	for _, n := range []int{1, 13, 14, 100, 1000} {
 		t.Run(fmt.Sprintf("%d rows", n), func(t *testing.T) {
 			path := dbPath(t)
 			rows := makeRows(n)
 			tbl := mustOpen(t, path)
 			insertAll(t, tbl, rows)
 			mustClose(t, tbl)
-
-			info, err := os.Stat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := info.Size(); got != 2*storage.PageSize {
-				t.Errorf("file size %d, want 2 pages (header + root leaf)", got)
-			}
 
 			tbl = mustOpen(t, path)
 			defer tbl.Close()
@@ -168,9 +159,9 @@ func TestPersistence(t *testing.T) {
 
 func TestAppendAcrossReopens(t *testing.T) {
 	path := dbPath(t)
-	all := makeRows(maxRows)
+	all := makeRows(300)
 	var want []Row
-	for _, batch := range [][]Row{all[:4], all[4:5], all[5:]} {
+	for _, batch := range [][]Row{all[:4], all[4:5], all[5:13], all[13:14], all[14:150], all[150:]} {
 		tbl := mustOpen(t, path)
 		insertAll(t, tbl, batch)
 		mustClose(t, tbl)

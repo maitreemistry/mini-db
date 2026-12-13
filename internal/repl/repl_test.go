@@ -259,16 +259,25 @@ func TestLineTooLong(t *testing.T) {
 	}
 }
 
-// Until node splitting exists, a 14th row doesn't fit and is reported.
-func TestLeafFullMessage(t *testing.T) {
+// The 14th row no longer fits in one leaf: the root splits and .btree
+// shows two leaves under it.
+func TestBTreeAfterSplit(t *testing.T) {
 	var in strings.Builder
 	var want []string
-	for id := 1; id <= 13; id++ {
+	for id := 1; id <= 14; id++ {
 		fmt.Fprintf(&in, "insert %d u u@x\n", id)
 		want = append(want, "Inserted 1 row.\n")
 	}
-	in.WriteString("insert 14 u u@x\n.exit\n")
-	want = append(want, "Error: id 14: leaf full (page 1 holds 13 cells)\n", "")
+	in.WriteString(".btree\n.exit\n")
+	tree := "internal page 1 (1 keys)\n  leaf page 2 (7 cells)\n"
+	for id := 1; id <= 7; id++ {
+		tree += fmt.Sprintf("    - %d\n", id)
+	}
+	tree += "  key 7\n  leaf page 3 (7 cells)\n"
+	for id := 8; id <= 14; id++ {
+		tree += fmt.Sprintf("    - %d\n", id)
+	}
+	want = append(want, tree, "")
 	if got := run(t, in.String()); got != session(want...) {
 		t.Errorf("\n got: %q\nwant: %q", got, session(want...))
 	}

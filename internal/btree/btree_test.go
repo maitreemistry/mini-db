@@ -217,20 +217,21 @@ func TestFillLeafToCapacity(t *testing.T) {
 				}
 			}
 
-			// One more key: a new key is "leaf full", an existing one is
-			// still reported as a duplicate.
-			err := tree.Insert(5, valueFor(5, tt.valueSize))
-			if !errors.Is(err, ErrLeafFull) {
-				t.Errorf("Insert into full leaf: %v, want ErrLeafFull", err)
-			}
-			if err != nil && !strings.Contains(err.Error(), "leaf full") {
-				t.Errorf("error message %q doesn't say leaf full", err)
-			}
+			// A duplicate into a full leaf is rejected without splitting.
 			if err := tree.Insert(10, valueFor(10, tt.valueSize)); !errors.Is(err, ErrDuplicateKey) {
 				t.Errorf("duplicate into full leaf: %v, want ErrDuplicateKey", err)
 			}
-			if after, _ := scan(t, tree); !slices.Equal(after, got) {
-				t.Error("failed inserts changed the leaf")
+			if d, _ := tree.Depth(); d != 1 {
+				t.Errorf("depth %d after a rejected duplicate, want 1", d)
+			}
+			// One more new key splits the leaf.
+			mustInsert(t, tree, 5)
+			checkInvariants(t, tree)
+			if d, _ := tree.Depth(); d != 2 {
+				t.Errorf("depth %d after overfilling a leaf, want 2", d)
+			}
+			if after, _ := scan(t, tree); len(after) != tt.capacity+1 {
+				t.Errorf("after split: %d keys, want %d", len(after), tt.capacity+1)
 			}
 		})
 	}
@@ -475,7 +476,19 @@ func TestOpenRejects(t *testing.T) {
 		{"value size too big", MaxValueSize + 1, nil, nil},
 		{"zeroed page (not a leaf, not a root)", 8, func(p *storage.Page) { clear(p[:]) }, ErrCorruptNode},
 		{"not marked root", 8, func(p *storage.Page) { p[offIsRoot] = 0 }, ErrCorruptNode},
-		{"internal node type", 8, func(p *storage.Page) { p[offNodeType] = nodeInternal }, ErrCorruptNode},
+		{"internal node type, no keys", 8, func(p *storage.Page) { p[offNodeType] = nodeInternal }, ErrCorruptNode},
+		{"internal root, child is page 0", 8, func(p *storage.Page) {
+			initInternal(p, true, 1)
+			internal{page: p}.insertCellForTest(0, 0, 5)
+		}, ErrCorruptNode},
+		{"internal root, child is itself", 8, func(p *storage.Page) {
+			initInternal(p, true, 1)
+			internal{page: p}.insertCellForTest(0, 1, 5)
+		}, ErrCorruptNode},
+		{"internal root, child past the end", 8, func(p *storage.Page) {
+			initInternal(p, true, 99)
+			internal{page: p}.insertCellForTest(0, 1, 5)
+		}, ErrCorruptNode},
 		{"unknown node type", 8, func(p *storage.Page) { p[offNodeType] = 7 }, ErrCorruptNode},
 		{"too many cells", 8, func(p *storage.Page) { binary.BigEndian.PutUint32(p[offNumCells:], 256) }, ErrCorruptNode},
 	}
@@ -520,4 +533,12 @@ func TestDump(t *testing.T) {
 	if out.String() != want {
 		t.Errorf("Dump =\n%s\nwant\n%s", out.String(), want)
 	}
+}
+
+// insertCellForTest appends a raw cell to an internal node (test helper for
+// building damaged pages).
+func (n internal) insertCellForTest(i int, child uint32, k uint64) {
+	n.setNumKeys(i + 1)
+	n.setChild(i, child)
+	n.setKey(i, k)
 }

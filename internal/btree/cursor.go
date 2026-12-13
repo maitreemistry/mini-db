@@ -38,7 +38,7 @@ func (c *Cursor) First() error {
 func (c *Cursor) Seek(k uint64) error {
 	c.valid = false
 	c.version = c.tree.version
-	pn, l, err := c.tree.findLeaf(k)
+	_, pn, l, err := c.tree.findLeaf(k)
 	if err != nil {
 		return fmt.Errorf("seek: %w", err)
 	}
