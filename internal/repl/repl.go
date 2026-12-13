@@ -20,8 +20,10 @@ const maxLineBytes = 1 << 20
 
 const helpText = `Commands:
   insert <id> <username> <email>   add a row (id: 32-bit integer)
-  select                           print all rows in insertion order
+  select                           print all rows, sorted by id
 Meta commands:
+  .btree                           print the users B+ tree
+  .constants                       print storage layout constants
   .help                            show this help
   .exit                            quit
 `
@@ -66,6 +68,15 @@ func execute(line string, out io.Writer, table *exec.Table) error {
 		switch line {
 		case ".help":
 			fmt.Fprint(out, helpText)
+			return nil
+		case ".btree":
+			return table.DumpTree(out)
+		case ".constants":
+			c := table.Constants()
+			fmt.Fprintf(out, "row size:         %d\n", c.RowSize)
+			fmt.Fprintf(out, "leaf header size: %d\n", c.LeafHeaderSize)
+			fmt.Fprintf(out, "leaf cell size:   %d\n", c.LeafCellSize)
+			fmt.Fprintf(out, "max leaf cells:   %d\n", c.MaxLeafCells)
 			return nil
 		default:
 			return fmt.Errorf("unrecognized meta command %q", line)

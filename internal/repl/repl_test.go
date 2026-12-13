@@ -1,6 +1,7 @@
 package repl
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -54,9 +55,34 @@ func TestREPL(t *testing.T) {
 			want:  session("Inserted 1 row.\n", "(1, alice, alice@example.com)\n(1 row)\n", ""),
 		},
 		{
-			name:  "select keeps insertion order",
-			input: "insert 2 b b@x\ninsert 1 a a@x\nselect\n.exit\n",
-			want:  session("Inserted 1 row.\n", "Inserted 1 row.\n", "(2, b, b@x)\n(1, a, a@x)\n(2 rows)\n", ""),
+			name:  "select sorts by id",
+			input: "insert 2 b b@x\ninsert -1 c c@x\ninsert 1 a a@x\nselect\n.exit\n",
+			want: session("Inserted 1 row.\n", "Inserted 1 row.\n", "Inserted 1 row.\n",
+				"(-1, c, c@x)\n(1, a, a@x)\n(2, b, b@x)\n(3 rows)\n", ""),
+		},
+		{
+			name:  "duplicate id is rejected",
+			input: "insert 1 a a@x\ninsert 1 b b@x\nselect\n.exit\n",
+			want:  session("Inserted 1 row.\n", "Error: id 1: duplicate key\n", "(1, a, a@x)\n(1 row)\n", ""),
+		},
+		{
+			name:  "btree on empty table",
+			input: ".btree\n.exit\n",
+			want:  session("leaf page 1 (0 cells)\n", ""),
+		},
+		{
+			name:  "btree shows sorted ids",
+			input: "insert 3 a a@x\ninsert -2 b b@x\ninsert 1 c c@x\n.btree\n.exit\n",
+			want: session("Inserted 1 row.\n", "Inserted 1 row.\n", "Inserted 1 row.\n",
+				"leaf page 1 (3 cells)\n  - -2\n  - 1\n  - 3\n", ""),
+		},
+		{
+			name:  "constants",
+			input: ".constants\n.exit\n",
+			want: session("row size:         299\n"+
+				"leaf header size: 10\n"+
+				"leaf cell size:   307\n"+
+				"max leaf cells:   13\n", ""),
 		},
 		{
 			name:  "select on empty table",
@@ -170,6 +196,7 @@ func TestErrorsKeepREPLRunning(t *testing.T) {
 		{"unknown command with args", "update 1 a b", `Error: unrecognized command "update"`},
 		{"commands are case-sensitive", "SELECT", `Error: unrecognized command "SELECT"`},
 		{"unknown meta command", ".tables", `Error: unrecognized meta command ".tables"`},
+		{"meta command with args", ".btree users", `Error: unrecognized meta command ".btree users"`},
 		{"insert with too few args", "insert 1 alice", "Error: usage: insert <id> <username> <email>"},
 		{"insert with too many args", "insert 1 a b c", "Error: usage: insert <id> <username> <email>"},
 		{"insert with no args", "insert", "Error: usage: insert <id> <username> <email>"},
@@ -229,5 +256,29 @@ func TestLineTooLong(t *testing.T) {
 	var out strings.Builder
 	if err := Run(strings.NewReader(input), &out, newTable(t)); err == nil {
 		t.Fatal("Run with an over-long line: want an error, got nil")
+	}
+}
+
+// The 14th row no longer fits in one leaf: the root splits and .btree
+// shows two leaves under it.
+func TestBTreeAfterSplit(t *testing.T) {
+	var in strings.Builder
+	var want []string
+	for id := 1; id <= 14; id++ {
+		fmt.Fprintf(&in, "insert %d u u@x\n", id)
+		want = append(want, "Inserted 1 row.\n")
+	}
+	in.WriteString(".btree\n.exit\n")
+	tree := "internal page 1 (1 keys)\n  leaf page 2 (7 cells)\n"
+	for id := 1; id <= 7; id++ {
+		tree += fmt.Sprintf("    - %d\n", id)
+	}
+	tree += "  key 7\n  leaf page 3 (7 cells)\n"
+	for id := 8; id <= 14; id++ {
+		tree += fmt.Sprintf("    - %d\n", id)
+	}
+	want = append(want, tree, "")
+	if got := run(t, in.String()); got != session(want...) {
+		t.Errorf("\n got: %q\nwant: %q", got, session(want...))
 	}
 }
