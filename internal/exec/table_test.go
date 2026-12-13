@@ -1,7 +1,6 @@
 package exec
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"minidb/internal/btree"
 	"minidb/internal/storage"
 )
 
@@ -52,12 +52,19 @@ func insertAll(t *testing.T, tbl *Table, rows []Row) {
 	}
 }
 
-// makeRows returns n distinct rows with ids from first upward. Every third
-// row has a negative id and max-length strings, so pages hold a mix.
-func makeRows(first, n int) []Row {
+// sortedByID returns a copy of rows sorted by id: the order Rows returns.
+func sortedByID(rows []Row) []Row {
+	s := slices.Clone(rows)
+	slices.SortFunc(s, func(a, b Row) int { return int(a.ID) - int(b.ID) })
+	return s
+}
+
+// makeRows returns n distinct rows in a scrambled id order, with every
+// third id negative and using max-length strings.
+func makeRows(n int) []Row {
 	rows := make([]Row, n)
 	for i := range rows {
-		id := first + i
+		id := (i*7)%n + 1 // a permutation of 1..n when n isn't a multiple of 7
 		r := Row{ID: int32(id), Username: fmt.Sprintf("user%d", id), Email: fmt.Sprintf("user%d@example.com", id)}
 		if id%3 == 0 {
 			r.ID = int32(-id)
@@ -69,6 +76,9 @@ func makeRows(first, n int) []Row {
 	return rows
 }
 
+// maxRows is how many rows fit before the single root leaf is full.
+const maxRows = 13
+
 func TestEmptyTable(t *testing.T) {
 	tbl := mustOpen(t, dbPath(t))
 	defer tbl.Close()
@@ -77,157 +87,148 @@ func TestEmptyTable(t *testing.T) {
 	}
 }
 
-func TestInsertThenRows(t *testing.T) {
+func TestRowsSortedByID(t *testing.T) {
 	tbl := mustOpen(t, dbPath(t))
 	defer tbl.Close()
-	want := []Row{
+	in := []Row{
 		{ID: 2, Username: "bob", Email: "bob@example.com"},
 		{ID: -7, Username: "alice", Email: "alice@example.com"},
+		{ID: 2147483647, Username: "max", Email: "max@x"},
 		{ID: 1, Username: "carol", Email: "carol@example.com"},
+		{ID: -2147483648, Username: "min", Email: "min@x"},
+		{ID: 0, Username: "zero", Email: "zero@x"},
 	}
-	insertAll(t, tbl, want)
-	// Rows come back in insertion order, not sorted by id (until Phase 3).
+	insertAll(t, tbl, in)
+	want := []Row{in[4], in[1], in[5], in[3], in[0], in[2]}
 	if got := mustRows(t, tbl); !slices.Equal(got, want) {
-		t.Errorf("Rows() = %v, want %v", got, want)
+		t.Errorf("Rows() = %v\nwant     %v", got, want)
+	}
+}
+
+func TestDuplicateID(t *testing.T) {
+	tbl := mustOpen(t, dbPath(t))
+	defer tbl.Close()
+	first := Row{ID: 5, Username: "first", Email: "f@x"}
+	insertAll(t, tbl, []Row{first})
+	err := tbl.Insert(Row{ID: 5, Username: "second", Email: "s@x"})
+	if !errors.Is(err, btree.ErrDuplicateKey) {
+		t.Fatalf("Insert duplicate = %v, want btree.ErrDuplicateKey", err)
+	}
+	if want := "id 5: duplicate key"; err.Error() != want {
+		t.Errorf("error message %q, want %q", err.Error(), want)
+	}
+	if got := mustRows(t, tbl); !slices.Equal(got, []Row{first}) {
+		t.Errorf("duplicate changed the table: %v", got)
+	}
+}
+
+func TestLeafFull(t *testing.T) {
+	tbl := mustOpen(t, dbPath(t))
+	defer tbl.Close()
+	rows := makeRows(maxRows)
+	insertAll(t, tbl, rows)
+	err := tbl.Insert(Row{ID: 1000, Username: "one", Email: "too@many"})
+	if !errors.Is(err, btree.ErrLeafFull) {
+		t.Fatalf("Insert row %d = %v, want btree.ErrLeafFull", maxRows+1, err)
+	}
+	if got := mustRows(t, tbl); !slices.Equal(got, sortedByID(rows)) {
+		t.Errorf("rows changed by the failed insert")
 	}
 }
 
 // Persistence tests: write, Close, reopen with a new Table, then check.
 func TestPersistence(t *testing.T) {
-	tests := []struct {
-		name      string
-		rows      int
-		wantPages uint32 // page count including page 0
-	}{
-		{"one row", 1, 2},
-		{"one page exactly full", rowsPerPage, 2},
-		{"first row of the second page", rowsPerPage + 1, 3},
-		{"100 rows over several pages", 100, 1 + 8}, // ceil(100/13) = 8 data pages
-		{"1000 rows", 1000, 1 + 77},                 // ceil(1000/13) = 77
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+	for _, n := range []int{1, 5, maxRows} {
+		t.Run(fmt.Sprintf("%d rows", n), func(t *testing.T) {
 			path := dbPath(t)
-			want := makeRows(1, tt.rows)
-
+			rows := makeRows(n)
 			tbl := mustOpen(t, path)
-			insertAll(t, tbl, want)
+			insertAll(t, tbl, rows)
 			mustClose(t, tbl)
 
 			info, err := os.Stat(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := info.Size(); got != int64(tt.wantPages)*storage.PageSize {
-				t.Errorf("file size %d, want %d pages", got, tt.wantPages)
+			if got := info.Size(); got != 2*storage.PageSize {
+				t.Errorf("file size %d, want 2 pages (header + root leaf)", got)
 			}
 
 			tbl = mustOpen(t, path)
 			defer tbl.Close()
-			if got := tbl.pager.PageCount(); got != tt.wantPages {
-				t.Errorf("PageCount() = %d, want %d", got, tt.wantPages)
+			if got := mustRows(t, tbl); !slices.Equal(got, sortedByID(rows)) {
+				t.Errorf("after reopen: %v\nwant %v", got, sortedByID(rows))
 			}
-			if got := mustRows(t, tbl); !slices.Equal(got, want) {
-				t.Errorf("after reopen: %d rows, want %d (or contents differ)", len(got), len(want))
+			if err := tbl.Insert(rows[0]); !errors.Is(err, btree.ErrDuplicateKey) {
+				t.Errorf("duplicate after reopen: %v, want ErrDuplicateKey", err)
 			}
 		})
 	}
 }
 
-// Appending after a reopen must continue the partly filled last page,
-// not start a new one, and survive another reopen.
 func TestAppendAcrossReopens(t *testing.T) {
 	path := dbPath(t)
+	all := makeRows(maxRows)
 	var want []Row
-	for i, batch := range []int{100, 7, 6, 50} {
-		rows := makeRows(len(want)+1, batch)
+	for _, batch := range [][]Row{all[:4], all[4:5], all[5:]} {
 		tbl := mustOpen(t, path)
-		insertAll(t, tbl, rows)
+		insertAll(t, tbl, batch)
 		mustClose(t, tbl)
-		want = append(want, rows...)
+		want = append(want, batch...)
 
 		tbl = mustOpen(t, path)
 		got := mustRows(t, tbl)
-		pages := tbl.pager.PageCount()
 		mustClose(t, tbl)
-		if !slices.Equal(got, want) {
-			t.Fatalf("after batch %d: got %d rows, want %d (or contents differ)", i, len(got), len(want))
-		}
-		// Pages are packed: no half-empty page in the middle.
-		wantPages := uint32(1 + (len(want)+rowsPerPage-1)/rowsPerPage)
-		if pages != wantPages {
-			t.Errorf("after batch %d (%d rows): %d pages, want %d", i, len(want), pages, wantPages)
+		if !slices.Equal(got, sortedByID(want)) {
+			t.Fatalf("after %d rows: got %v", len(want), got)
 		}
 	}
 }
 
 func TestRejectedRowChangesNothing(t *testing.T) {
-	tests := []struct {
-		name string
-		rows int // rows already in the table: 0 = no data page, 13 = last page full
-	}{
-		{"empty table", 0},
-		{"room on last page", 5},
-		{"last page full", rowsPerPage},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			path := dbPath(t)
-			want := makeRows(1, tt.rows)
-			tbl := mustOpen(t, path)
-			insertAll(t, tbl, want)
-			pagesBefore := tbl.pager.PageCount()
-
-			for _, bad := range []Row{
-				{ID: 99, Username: strings.Repeat("u", 33), Email: "e"},
-				{ID: 99, Username: "u", Email: strings.Repeat("e", 256)},
-			} {
-				if err := tbl.Insert(bad); !errors.Is(err, ErrTextTooLong) {
-					t.Fatalf("Insert(too long) = %v, want ErrTextTooLong", err)
-				}
-			}
-			if got := tbl.pager.PageCount(); got != pagesBefore {
-				t.Errorf("rejected insert changed page count %d -> %d", pagesBefore, got)
-			}
-			mustClose(t, tbl)
-
-			tbl = mustOpen(t, path)
-			defer tbl.Close()
-			if got := mustRows(t, tbl); !slices.Equal(got, want) {
-				t.Errorf("after reopen: %v, want %v", got, want)
-			}
-		})
-	}
-}
-
-func TestCorruptRowCount(t *testing.T) {
 	path := dbPath(t)
+	want := makeRows(5)
 	tbl := mustOpen(t, path)
-	insertAll(t, tbl, makeRows(1, 3))
+	insertAll(t, tbl, want)
+	for _, bad := range []Row{
+		{ID: 99, Username: strings.Repeat("u", 33), Email: "e"},
+		{ID: 99, Username: "u", Email: strings.Repeat("e", 256)},
+	} {
+		if err := tbl.Insert(bad); !errors.Is(err, ErrTextTooLong) {
+			t.Fatalf("Insert(too long) = %v, want ErrTextTooLong", err)
+		}
+	}
 	mustClose(t, tbl)
-
-	// Overwrite page 1's num_rows on disk with an impossible value.
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var b [4]byte
-	binary.BigEndian.PutUint32(b[:], rowsPerPage+1)
-	_, err = f.WriteAt(b[:], storage.PageSize)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	tbl = mustOpen(t, path)
 	defer tbl.Close()
-	if _, err := tbl.Rows(); !errors.Is(err, ErrCorruptPage) {
-		t.Errorf("Rows() error = %v, want ErrCorruptPage", err)
+	if got := mustRows(t, tbl); !slices.Equal(got, sortedByID(want)) {
+		t.Errorf("after reopen: %v", got)
 	}
-	if err := tbl.Insert(Row{ID: 1}); !errors.Is(err, ErrCorruptPage) {
-		t.Errorf("Insert error = %v, want ErrCorruptPage", err)
+}
+
+// The id lives in both the key and the row; Rows must notice a mismatch.
+func TestKeyRowMismatchIsCorrupt(t *testing.T) {
+	tbl := mustOpen(t, dbPath(t))
+	defer tbl.Close()
+	var buf [RowSize]byte
+	if err := (Row{ID: 6, Username: "a", Email: "b"}).Serialize(buf[:]); err != nil {
+		t.Fatal(err)
+	}
+	if err := tbl.tree.Insert(keyOf(5), buf[:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tbl.Rows(); !errors.Is(err, ErrCorruptRow) {
+		t.Errorf("Rows() = %v, want ErrCorruptRow", err)
+	}
+}
+
+func TestConstants(t *testing.T) {
+	tbl := mustOpen(t, dbPath(t))
+	defer tbl.Close()
+	want := Constants{RowSize: 299, LeafHeaderSize: 10, LeafCellSize: 307, MaxLeafCells: 13}
+	if got := tbl.Constants(); got != want {
+		t.Errorf("Constants() = %+v, want %+v", got, want)
 	}
 }
 
@@ -243,5 +244,35 @@ func TestOpenRejectsNonDatabase(t *testing.T) {
 	}
 	if !errors.Is(err, storage.ErrBadFileSize) {
 		t.Errorf("Open error = %v, want storage.ErrBadFileSize", err)
+	}
+}
+
+// A file whose page 1 isn't a root leaf (for example the flat data page
+// format used before the B+ tree) is rejected, and the file is closed.
+func TestOpenRejectsNonTreePage1(t *testing.T) {
+	path := dbPath(t)
+	p, err := storage.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, page, err := p.Allocate()
+	if err != nil {
+		t.Fatal(err)
+	}
+	page[3] = 3 // [num_rows uint32 = 3]: byte 0 = 0 reads as an internal node
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	tbl, err := Open(path)
+	if err == nil {
+		tbl.Close()
+		t.Fatal("Open succeeded")
+	}
+	if !errors.Is(err, btree.ErrCorruptNode) {
+		t.Errorf("Open error = %v, want btree.ErrCorruptNode", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Errorf("file left open after failed Open: %v", err)
 	}
 }

@@ -13,9 +13,6 @@ func TestRowSize(t *testing.T) {
 	if RowSize != 299 {
 		t.Errorf("RowSize = %d, want 299", RowSize)
 	}
-	if rowsPerPage != 13 {
-		t.Errorf("rowsPerPage = %d, want 13", rowsPerPage)
-	}
 }
 
 func TestRowRoundTrip(t *testing.T) {
