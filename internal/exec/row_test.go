@@ -2,187 +2,170 @@ package exec
 
 import (
 	"bytes"
-	"encoding/binary"
 	"errors"
 	"math"
+	"reflect"
 	"strings"
 	"testing"
+
+	"minidb/internal/catalog"
 )
 
-func TestRowSize(t *testing.T) {
-	if RowSize != 299 {
-		t.Errorf("RowSize = %d, want 299", RowSize)
+// usersSchema is the old fixed users table, now just one schema among many.
+var usersSchema = &catalog.TableSchema{Name: "users", PK: 0, Columns: []catalog.Column{
+	{Name: "id", Type: catalog.TypeInt},
+	{Name: "username", Type: catalog.TypeText, Size: 32},
+	{Name: "email", Type: catalog.TypeText, Size: 255},
+}}
+
+// mixedSchema has the primary key in the middle and several INTs and TEXTs.
+var mixedSchema = &catalog.TableSchema{Name: "mixed", PK: 2, Columns: []catalog.Column{
+	{Name: "a", Type: catalog.TypeText, Size: 1},
+	{Name: "b", Type: catalog.TypeInt},
+	{Name: "id", Type: catalog.TypeInt},
+	{Name: "c", Type: catalog.TypeText, Size: 10},
+}}
+
+func TestRowSizes(t *testing.T) {
+	if got := usersSchema.RowSize(); got != 299 {
+		t.Errorf("users RowSize = %d, want 299", got)
+	}
+	if got := mixedSchema.RowSize(); got != (4+1)+4+4+(4+10) {
+		t.Errorf("mixed RowSize = %d", got)
 	}
 }
 
 func TestRowRoundTrip(t *testing.T) {
 	tests := []struct {
-		name string
-		row  Row
+		name   string
+		schema *catalog.TableSchema
+		row    Row
 	}{
-		{"simple", Row{ID: 1, Username: "alice", Email: "alice@example.com"}},
-		{"zero id, empty strings", Row{ID: 0, Username: "", Email: ""}},
-		{"negative id", Row{ID: -42, Username: "neg", Email: "n@x"}},
-		{"min int32", Row{ID: math.MinInt32, Username: "min", Email: "min@x"}},
-		{"max int32", Row{ID: math.MaxInt32, Username: "max", Email: "max@x"}},
-		{"max-length strings", Row{ID: 7, Username: strings.Repeat("u", 32), Email: strings.Repeat("e", 255)}},
-		{"multibyte UTF-8 at max bytes", Row{ID: 8, Username: strings.Repeat("é", 16), Email: strings.Repeat("日本", 42)}},
-		// Zero bytes are stored with an explicit length, so they survive
-		// (a C-style NUL terminator would cut the string short).
-		{"embedded zero bytes", Row{ID: 9, Username: "a\x00b", Email: "\x00\x00"}},
+		{"users", usersSchema, Row{IntValue(1), TextValue("alice"), TextValue("alice@example.com")}},
+		{"users at max lengths", usersSchema, Row{IntValue(-7), TextValue(strings.Repeat("u", 32)), TextValue(strings.Repeat("e", 255))}},
+		{"empty strings", usersSchema, Row{IntValue(0), TextValue(""), TextValue("")}},
+		{"int32 extremes", mixedSchema, Row{TextValue("x"), IntValue(math.MinInt32), IntValue(math.MaxInt32), TextValue("0123456789")}},
+		{"multibyte UTF-8 at max bytes", mixedSchema, Row{TextValue(""), IntValue(1), IntValue(2), TextValue("ééééé")}},
+		{"zero bytes in text", mixedSchema, Row{TextValue("\x00"), IntValue(1), IntValue(2), TextValue("a\x00b")}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			buf := make([]byte, RowSize)
-			if err := tt.row.Serialize(buf); err != nil {
-				t.Fatalf("Serialize: %v", err)
+			buf := make([]byte, tt.schema.RowSize())
+			if err := encodeRow(tt.schema, tt.row, buf); err != nil {
+				t.Fatalf("encodeRow: %v", err)
 			}
-			got, err := DeserializeRow(buf)
+			got, err := decodeRow(tt.schema, buf)
 			if err != nil {
-				t.Fatalf("DeserializeRow: %v", err)
+				t.Fatalf("decodeRow: %v", err)
 			}
-			if got != tt.row {
-				t.Errorf("round trip: got %+v, want %+v", got, tt.row)
+			if !reflect.DeepEqual(got, tt.row) {
+				t.Errorf("round trip: got %v, want %v", got, tt.row)
 			}
 		})
 	}
 }
 
-// TestRowLayout pins the exact bytes of one row, so an accidental format
-// change fails here rather than as unreadable data files.
+// The users row is byte-for-byte the same format as before the catalog.
 func TestRowLayout(t *testing.T) {
-	buf := make([]byte, RowSize)
-	if err := (Row{ID: -2, Username: "bob", Email: "b@x.io"}).Serialize(buf); err != nil {
+	buf := make([]byte, usersSchema.RowSize())
+	if err := encodeRow(usersSchema, Row{IntValue(-2), TextValue("bob"), TextValue("b@x.io")}, buf); err != nil {
 		t.Fatal(err)
 	}
-	want := make([]byte, RowSize)
-	copy(want[0:], []byte{0xFF, 0xFF, 0xFF, 0xFE}) // -2 as two's-complement, big-endian
+	want := make([]byte, 299)
+	copy(want[0:], []byte{0xFF, 0xFF, 0xFF, 0xFE}) // -2, two's complement
 	copy(want[4:], []byte{0, 0, 0, 3})             // username length
-	copy(want[8:], "bob")                          // username, zero-padded to [40]
+	copy(want[8:], "bob")                          // padded to [40]
 	copy(want[40:], []byte{0, 0, 0, 6})            // email length
-	copy(want[44:], "b@x.io")                      // email, zero-padded to [299]
+	copy(want[44:], "b@x.io")                      // padded to [299]
 	if !bytes.Equal(buf, want) {
-		t.Errorf("serialized bytes differ\n got % x\nwant % x", buf[:56], want[:56])
+		t.Errorf("bytes differ\n got % x\nwant % x", buf[:56], want[:56])
 	}
-	if offUsername != 8 || offEmailLen != 40 || offEmail != 44 {
-		t.Errorf("offsets: username %d, email len %d, email %d; want 8, 40, 44", offUsername, offEmailLen, offEmail)
+
+	// The mixed schema: columns in schema order, whatever the PK position.
+	buf = make([]byte, mixedSchema.RowSize())
+	if err := encodeRow(mixedSchema, Row{TextValue("z"), IntValue(1), IntValue(258), TextValue("hi")}, buf); err != nil {
+		t.Fatal(err)
+	}
+	want = []byte{
+		0, 0, 0, 1, 'z', // a: length 1, "z"
+		0, 0, 0, 1, // b = 1
+		0, 0, 1, 2, // id = 258
+		0, 0, 0, 2, 'h', 'i', 0, 0, 0, 0, 0, 0, 0, 0, // c: length 2, "hi", padded to 10
+	}
+	if !bytes.Equal(buf, want) {
+		t.Errorf("mixed bytes\n got % x\nwant % x", buf, want)
 	}
 }
 
-func TestSerializeClearsOldBytes(t *testing.T) {
-	buf := bytes.Repeat([]byte{0xAA}, RowSize+10)
-	if err := (Row{ID: 1, Username: "a", Email: "b"}).Serialize(buf); err != nil {
+func TestEncodeRowClearsOldBytes(t *testing.T) {
+	buf := bytes.Repeat([]byte{0xAA}, usersSchema.RowSize()+5)
+	if err := encodeRow(usersSchema, Row{IntValue(1), TextValue("a"), TextValue("b")}, buf); err != nil {
 		t.Fatal(err)
 	}
-	// Padding after the short strings must be zero, not the old 0xAA.
 	for _, i := range []int{9, 39, 45, 298} {
 		if buf[i] != 0 {
 			t.Errorf("byte %d = %#x, want 0", i, buf[i])
 		}
 	}
-	// Bytes past RowSize belong to someone else (the next row on the page).
-	if buf[RowSize] != 0xAA {
-		t.Errorf("Serialize wrote past RowSize")
+	if buf[299] != 0xAA {
+		t.Error("encodeRow wrote past the row size")
 	}
 }
 
-func TestSerializeErrors(t *testing.T) {
+func TestEncodeRowErrors(t *testing.T) {
 	tests := []struct {
 		name    string
 		row     Row
-		bufLen  int
-		wantErr error // nil: any error is fine
+		wantErr error // nil: any error
 	}{
-		{"username too long", Row{Username: strings.Repeat("u", 33)}, RowSize, ErrTextTooLong},
-		{"email too long", Row{Email: strings.Repeat("e", 256)}, RowSize, ErrTextTooLong},
-		{"buffer too small", Row{ID: 1}, RowSize - 1, nil},
+		{"username one byte over", Row{IntValue(1), TextValue(strings.Repeat("u", 33)), TextValue("")}, ErrTextTooLong},
+		{"email one byte over", Row{IntValue(1), TextValue(""), TextValue(strings.Repeat("e", 256))}, ErrTextTooLong},
+		{"multibyte over by one byte", Row{IntValue(1), TextValue(strings.Repeat("é", 16) + "x"), TextValue("")}, ErrTextTooLong},
+		{"TEXT value in INT column", Row{TextValue("1"), TextValue(""), TextValue("")}, ErrTypeMismatch},
+		{"INT value in TEXT column", Row{IntValue(1), IntValue(2), TextValue("")}, ErrTypeMismatch},
+		{"too few values", Row{IntValue(1), TextValue("")}, nil},
+		{"too many values", Row{IntValue(1), TextValue(""), TextValue(""), TextValue("")}, nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			buf := make([]byte, tt.bufLen)
-			err := tt.row.Serialize(buf)
+			err := encodeRow(usersSchema, tt.row, make([]byte, usersSchema.RowSize()))
 			if err == nil {
-				t.Fatal("Serialize succeeded, want an error")
+				t.Fatal("encodeRow succeeded")
 			}
 			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
 				t.Errorf("error = %v, want %v", err, tt.wantErr)
 			}
 		})
 	}
+	if err := encodeRow(usersSchema, Row{IntValue(1), TextValue(""), TextValue("")}, make([]byte, 298)); err == nil {
+		t.Error("encodeRow into a short buffer succeeded")
+	}
 }
 
-func TestDeserializeCorrupt(t *testing.T) {
-	valid := func() []byte {
-		b := make([]byte, RowSize)
-		if err := (Row{ID: 1, Username: "a", Email: "b"}).Serialize(b); err != nil {
-			t.Fatal(err)
+func TestDecodeRowCorrupt(t *testing.T) {
+	valid := make([]byte, usersSchema.RowSize())
+	if err := encodeRow(usersSchema, Row{IntValue(1), TextValue("a"), TextValue("b")}, valid); err != nil {
+		t.Fatal(err)
+	}
+	damaged := bytes.Clone(valid)
+	damaged[7] = 33 // username length 33 > 32
+	tests := map[string][]byte{
+		"short":               valid[:298],
+		"long":                append(bytes.Clone(valid), 0),
+		"text length too big": damaged,
+	}
+	for name, b := range tests {
+		if _, err := decodeRow(usersSchema, b); !errors.Is(err, ErrCorruptRow) {
+			t.Errorf("%s: decodeRow = %v, want ErrCorruptRow", name, err)
 		}
-		return b
-	}
-	tests := []struct {
-		name  string
-		bytes func() []byte
-	}{
-		{"short buffer", func() []byte { return valid()[:RowSize-1] }},
-		{"empty buffer", func() []byte { return nil }},
-		{"username length 33", func() []byte {
-			b := valid()
-			binary.BigEndian.PutUint32(b[offUsernameLen:], 33)
-			return b
-		}},
-		{"email length 256", func() []byte {
-			b := valid()
-			binary.BigEndian.PutUint32(b[offEmailLen:], 256)
-			return b
-		}},
-		{"huge length", func() []byte {
-			b := valid()
-			binary.BigEndian.PutUint32(b[offEmailLen:], math.MaxUint32)
-			return b
-		}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if _, err := DeserializeRow(tt.bytes()); !errors.Is(err, ErrCorruptRow) {
-				t.Errorf("error = %v, want ErrCorruptRow", err)
-			}
-		})
 	}
 }
 
-func TestTextLengthLimits(t *testing.T) {
-	tests := []struct {
-		name     string
-		username string
-		email    string
-		wantErr  bool
-	}{
-		{"empty strings", "", "", false},
-		{"username at max", strings.Repeat("u", 32), "e", false},
-		{"username one over", strings.Repeat("u", 33), "e", true},
-		{"email at max", "u", strings.Repeat("e", 255), false},
-		{"email one over", "u", strings.Repeat("e", 256), true},
-		// "é" is 2 bytes in UTF-8: 16 of them are 32 bytes but only 16
-		// characters. The limit counts bytes.
-		{"multibyte at max bytes", strings.Repeat("é", 16), "e", false},
-		{"multibyte one byte over", strings.Repeat("é", 16) + "x", "e", true},
+func TestValueString(t *testing.T) {
+	if got := IntValue(-3).String(); got != "-3" {
+		t.Errorf("IntValue(-3) = %q", got)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := Row{ID: 1, Username: tt.username, Email: tt.email}.Validate()
-			if tt.wantErr && !errors.Is(err, ErrTextTooLong) {
-				t.Errorf("Validate() = %v, want ErrTextTooLong", err)
-			}
-			if !tt.wantErr && err != nil {
-				t.Errorf("Validate() = %v, want nil", err)
-			}
-		})
-	}
-}
-
-func TestRowString(t *testing.T) {
-	got := Row{ID: -3, Username: "bob", Email: "b@x.com"}.String()
-	if want := "(-3, bob, b@x.com)"; got != want {
-		t.Errorf("String() = %q, want %q", got, want)
+	if got := TextValue("it's").String(); got != "it's" {
+		t.Errorf("TextValue = %q", got)
 	}
 }

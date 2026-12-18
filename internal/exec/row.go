@@ -4,125 +4,103 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strconv"
+
+	"minidb/internal/catalog"
 )
 
-// Column limits of the fixed Phase 1–5 users table:
-// id INT, username TEXT(32), email TEXT(255).
-// TEXT sizes count bytes, not characters, because rows are stored with a
-// fixed number of bytes per column (Phase 2 onward).
-const (
-	UsernameMaxBytes = 32
-	EmailMaxBytes    = 255
+// Errors about row values. Check them with errors.Is.
+var (
+	ErrTextTooLong  = errors.New("text too long")
+	ErrTypeMismatch = errors.New("type mismatch")
+	ErrCorruptRow   = errors.New("corrupt row")
 )
 
-// RowSize is the serialized size of a users row: an INT is 4 bytes and a
-// TEXT(n) is a 4-byte length plus n bytes. 4 + (4+32) + (4+255) = 299.
-const RowSize = 4 + (4 + UsernameMaxBytes) + (4 + EmailMaxBytes)
-
-// Byte offsets of each column inside a serialized row.
-const (
-	offID          = 0
-	offUsernameLen = offID + 4
-	offUsername    = offUsernameLen + 4
-	offEmailLen    = offUsername + UsernameMaxBytes
-	offEmail       = offEmailLen + 4
-)
-
-// ErrCorruptRow is returned when serialized row bytes can't be decoded.
-var ErrCorruptRow = errors.New("corrupt row")
-
-// ErrTextTooLong is returned when a TEXT value has more bytes than its
-// column allows. Callers can check for it with errors.Is.
-var ErrTextTooLong = errors.New("text too long")
-
-// Row is one row of the fixed users table.
-type Row struct {
-	ID       int32
-	Username string
-	Email    string
+// Value is one column value: an INT or a TEXT. There are no NULLs.
+type Value struct {
+	Type catalog.ColumnType
+	Int  int32
+	Text string
 }
 
-// Validate checks the row against the column limits. len() of a Go string
-// is its length in bytes (UTF-8), which is exactly what TEXT(n) limits.
-func (r Row) Validate() error {
-	if len(r.Username) > UsernameMaxBytes {
-		return fmt.Errorf("username is %d bytes, max %d: %w", len(r.Username), UsernameMaxBytes, ErrTextTooLong)
+// IntValue and TextValue build values.
+func IntValue(v int32) Value   { return Value{Type: catalog.TypeInt, Int: v} }
+func TextValue(s string) Value { return Value{Type: catalog.TypeText, Text: s} }
+
+// String formats the value for display: the number, or the text as is.
+func (v Value) String() string {
+	if v.Type == catalog.TypeInt {
+		return strconv.Itoa(int(v.Int))
 	}
-	if len(r.Email) > EmailMaxBytes {
-		return fmt.Errorf("email is %d bytes, max %d: %w", len(r.Email), EmailMaxBytes, ErrTextTooLong)
-	}
-	return nil
+	return v.Text
 }
 
-// String formats the row as "(id, username, email)". Implementing String
-// makes Row satisfy fmt.Stringer, so fmt.Println(row) uses this format.
-func (r Row) String() string {
-	return fmt.Sprintf("(%d, %s, %s)", r.ID, r.Username, r.Email)
-}
+// Row is one row's values, in the table's column order.
+type Row []Value
 
-// Serialize writes r into dst[:RowSize] in the on-disk row format.
-// It writes in place (dst is usually a slice of a page) rather than
-// returning a new slice, so inserting a row allocates nothing.
+// encodeRow writes row into dst[:s.RowSize()] in the table's row format:
+// the columns in schema order, each in a fixed number of bytes, big-endian.
 //
-// Layout, all big-endian:
+//	INT      4 bytes, two's-complement int32 (the value itself, not the
+//	         key encoding)
+//	TEXT(n)  4-byte length in bytes, then n bytes, zero-padded
 //
-//	[0:4]     id as a two's-complement int32
-//	[4:8]     username length in bytes
-//	[8:40]    username bytes, zero-padded to 32
-//	[40:44]   email length in bytes
-//	[44:299]  email bytes, zero-padded to 255
-func (r Row) Serialize(dst []byte) error {
-	if len(dst) < RowSize {
-		return fmt.Errorf("serialize row: buffer is %d bytes, need %d", len(dst), RowSize)
+// Every column has a fixed size, so every row of a table has the same size
+// and is the value of one B+ tree cell. dst is zeroed first, so no bytes of
+// an older row survive in the padding.
+func encodeRow(s *catalog.TableSchema, row Row, dst []byte) error {
+	if len(row) != len(s.Columns) {
+		return fmt.Errorf("table %s has %d columns, got %d values", s.Name, len(s.Columns), len(row))
 	}
-	if err := r.Validate(); err != nil {
-		return err
+	if len(dst) < s.RowSize() {
+		return fmt.Errorf("encode row: buffer is %d bytes, need %d", len(dst), s.RowSize())
 	}
-	dst = dst[:RowSize]
-	// Zero first: dst may hold an older row, and its bytes must not leak
-	// into the padding after a shorter string.
+	dst = dst[:s.RowSize()]
 	clear(dst)
-	// uint32(int32) keeps the same 32 bits, so negative ids round-trip.
-	binary.BigEndian.PutUint32(dst[offID:], uint32(r.ID))
-	putText(dst[offUsernameLen:], r.Username)
-	putText(dst[offEmailLen:], r.Email)
+	off := 0
+	for i, c := range s.Columns {
+		v := row[i]
+		if v.Type != c.Type {
+			return fmt.Errorf("column %s is %s, got a %s value: %w", c.Name, c.Type, v.Type, ErrTypeMismatch)
+		}
+		switch c.Type {
+		case catalog.TypeInt:
+			// uint32(int32) keeps the same 32 bits, so negatives round-trip.
+			binary.BigEndian.PutUint32(dst[off:], uint32(v.Int))
+		case catalog.TypeText:
+			// len() of a Go string counts bytes, which is what TEXT(n) limits.
+			if len(v.Text) > c.Size {
+				return fmt.Errorf("column %s: text is %d bytes, max %d: %w", c.Name, len(v.Text), c.Size, ErrTextTooLong)
+			}
+			binary.BigEndian.PutUint32(dst[off:], uint32(len(v.Text)))
+			copy(dst[off+4:], v.Text)
+		}
+		off += c.StoredSize()
+	}
 	return nil
 }
 
-// DeserializeRow decodes a row written by Serialize.
-func DeserializeRow(src []byte) (Row, error) {
-	if len(src) < RowSize {
-		return Row{}, fmt.Errorf("row is %d bytes, need %d: %w", len(src), RowSize, ErrCorruptRow)
+// decodeRow reads a row written by encodeRow.
+func decodeRow(s *catalog.TableSchema, src []byte) (Row, error) {
+	if len(src) != s.RowSize() {
+		return nil, fmt.Errorf("table %s: row is %d bytes, want %d: %w", s.Name, len(src), s.RowSize(), ErrCorruptRow)
 	}
-	username, err := getText(src[offUsernameLen:], UsernameMaxBytes)
-	if err != nil {
-		return Row{}, fmt.Errorf("username: %w", err)
+	row := make(Row, len(s.Columns))
+	off := 0
+	for i, c := range s.Columns {
+		switch c.Type {
+		case catalog.TypeInt:
+			row[i] = IntValue(int32(binary.BigEndian.Uint32(src[off:])))
+		case catalog.TypeText:
+			// A length bigger than the column means damaged bytes; trusting
+			// it would read into the next column.
+			n := binary.BigEndian.Uint32(src[off:])
+			if n > uint32(c.Size) {
+				return nil, fmt.Errorf("table %s column %s: length %d exceeds %d: %w", s.Name, c.Name, n, c.Size, ErrCorruptRow)
+			}
+			row[i] = TextValue(string(src[off+4 : off+4+int(n)]))
+		}
+		off += c.StoredSize()
 	}
-	email, err := getText(src[offEmailLen:], EmailMaxBytes)
-	if err != nil {
-		return Row{}, fmt.Errorf("email: %w", err)
-	}
-	return Row{
-		ID:       int32(binary.BigEndian.Uint32(src[offID:])),
-		Username: username,
-		Email:    email,
-	}, nil
-}
-
-// putText writes a TEXT column: a 4-byte length, then the bytes. The
-// caller has already zeroed the padding and checked the length.
-func putText(dst []byte, s string) {
-	binary.BigEndian.PutUint32(dst, uint32(len(s)))
-	copy(dst[4:], s)
-}
-
-// getText reads a TEXT(maxBytes) column. A length bigger than the column
-// means the bytes are damaged; trusting it would read into the next column.
-func getText(src []byte, maxBytes int) (string, error) {
-	n := binary.BigEndian.Uint32(src)
-	if n > uint32(maxBytes) {
-		return "", fmt.Errorf("length %d exceeds %d: %w", n, maxBytes, ErrCorruptRow)
-	}
-	// string(bytes) copies, so the result doesn't alias the page.
-	return string(src[4 : 4+n]), nil
+	return row, nil
 }
