@@ -4,11 +4,10 @@ import (
 	"bufio"
 	"fmt"
 	"io"
-	"math"
-	"strconv"
 	"strings"
 
 	"minidb/internal/exec"
+	"minidb/internal/sql"
 )
 
 // Prompt is printed before reading each command.
@@ -18,14 +17,20 @@ const Prompt = "minidb> "
 // a longer line makes Scan fail with bufio.ErrTooLong.
 const maxLineBytes = 1 << 20
 
-const helpText = `Commands:
-  insert <id> <username> <email>   add a row (id: 32-bit integer)
-  select                           print all rows, sorted by id
+const helpText = `Enter one SQL statement per line, for example:
+  CREATE TABLE users (id INT, name TEXT(32), PRIMARY KEY (id))
+  INSERT INTO users VALUES (1, 'alice')
+  SELECT * FROM users WHERE id > 0
+  UPDATE users SET name = 'bob' WHERE id = 1
+  DELETE FROM users WHERE id = 1
+  DROP TABLE users
 Meta commands:
-  .btree                           print the users B+ tree
-  .constants                       print storage layout constants
-  .help                            show this help
-  .exit                            quit
+  .tables              list the tables
+  .schema [table]      show the CREATE TABLE statement of one or all tables
+  .btree <table>       print a table's B+ tree
+  .constants           print storage layout constants
+  .help                show this help
+  .exit                quit
 `
 
 // Run reads commands from in, one per line, and writes results to out until
@@ -35,7 +40,7 @@ Meta commands:
 //
 // Command errors are printed and the loop continues; Run itself only
 // returns an error if reading the input fails.
-func Run(in io.Reader, out io.Writer, table *exec.Table) error {
+func Run(in io.Reader, out io.Writer, db *exec.DB) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 4096), maxLineBytes)
 
@@ -56,86 +61,89 @@ func Run(in io.Reader, out io.Writer, table *exec.Table) error {
 		if line == ".exit" {
 			return nil
 		}
-		if err := execute(line, out, table); err != nil {
+		var err error
+		if strings.HasPrefix(line, ".") {
+			err = meta(strings.Fields(line), out, db)
+		} else {
+			err = statement(line, out, db)
+		}
+		if err != nil {
 			fmt.Fprintf(out, "Error: %v\n", err)
 		}
 	}
 }
 
-// execute runs one non-empty, trimmed input line other than .exit.
-func execute(line string, out io.Writer, table *exec.Table) error {
-	if strings.HasPrefix(line, ".") {
-		switch line {
-		case ".help":
-			fmt.Fprint(out, helpText)
-			return nil
-		case ".btree":
-			return table.DumpTree(out)
-		case ".constants":
-			c := table.Constants()
-			fmt.Fprintf(out, "row size:         %d\n", c.RowSize)
-			fmt.Fprintf(out, "leaf header size: %d\n", c.LeafHeaderSize)
-			fmt.Fprintf(out, "leaf cell size:   %d\n", c.LeafCellSize)
-			fmt.Fprintf(out, "max leaf cells:   %d\n", c.MaxLeafCells)
-			return nil
-		default:
-			return fmt.Errorf("unrecognized meta command %q", line)
-		}
-	}
-
-	// strings.Fields splits on any run of whitespace, so values can't
-	// contain spaces. That's fine until the SQL parser arrives in Phase 5.
-	fields := strings.Fields(line)
-	switch fields[0] {
-	case "insert":
-		return insert(fields[1:], out, table)
-	case "select":
-		if len(fields) != 1 {
-			return fmt.Errorf("usage: select")
-		}
-		rows, err := table.Rows()
-		if err != nil {
-			return err
-		}
-		for _, r := range rows {
-			fmt.Fprintln(out, r)
-		}
-		fmt.Fprintf(out, "(%d %s)\n", len(rows), plural(len(rows), "row", "rows"))
-		return nil
-	default:
-		return fmt.Errorf("unrecognized command %q", fields[0])
-	}
-}
-
-// insert handles "insert <id> <username> <email>"; args excludes "insert".
-func insert(args []string, out io.Writer, table *exec.Table) error {
-	if len(args) != 3 {
-		return fmt.Errorf("usage: insert <id> <username> <email>")
-	}
-	id, err := parseID(args[0])
+// statement parses and runs one SQL statement.
+func statement(line string, out io.Writer, db *exec.DB) error {
+	stmt, err := sql.Parse(line)
 	if err != nil {
 		return err
 	}
-	if err := table.Insert(exec.Row{ID: id, Username: args[1], Email: args[2]}); err != nil {
+	res, err := db.Execute(stmt)
+	if err != nil {
 		return err
 	}
-	fmt.Fprintln(out, "Inserted 1 row.")
+	if res.Columns != nil {
+		printTable(out, res.Columns, res.Rows)
+	} else if res.Message != "" {
+		fmt.Fprintln(out, res.Message)
+	}
 	return nil
 }
 
-// parseID parses a base-10 int32. ParseInt with bitSize 32 rejects values
-// outside [-2147483648, 2147483647], so the int32 conversion can't overflow.
-func parseID(s string) (int32, error) {
-	v, err := strconv.ParseInt(s, 10, 32)
-	if err != nil {
-		return 0, fmt.Errorf("invalid id %q: must be an integer from %d to %d", s, math.MinInt32, math.MaxInt32)
+// meta runs a meta command; args[0] is the command itself.
+func meta(args []string, out io.Writer, db *exec.DB) error {
+	usage := func(u string) error { return fmt.Errorf("usage: %s", u) }
+	switch args[0] {
+	case ".exit":
+		// Run handles a bare ".exit"; reaching here means it had arguments.
+		return usage(".exit")
+	case ".help":
+		if len(args) != 1 {
+			return usage(".help")
+		}
+		fmt.Fprint(out, helpText)
+	case ".tables":
+		if len(args) != 1 {
+			return usage(".tables")
+		}
+		for _, name := range db.Tables() {
+			fmt.Fprintln(out, name)
+		}
+	case ".schema":
+		switch len(args) {
+		case 1:
+			for _, name := range db.Tables() {
+				s, err := db.Schema(name)
+				if err != nil {
+					return err
+				}
+				fmt.Fprintln(out, s+";")
+			}
+		case 2:
+			// Names are case-insensitive, like in SQL.
+			s, err := db.Schema(strings.ToLower(args[1]))
+			if err != nil {
+				return err
+			}
+			fmt.Fprintln(out, s+";")
+		default:
+			return usage(".schema [table]")
+		}
+	case ".btree":
+		if len(args) != 2 {
+			return usage(".btree <table>")
+		}
+		return db.DumpTree(out, strings.ToLower(args[1]))
+	case ".constants":
+		if len(args) != 1 {
+			return usage(".constants")
+		}
+		for _, c := range exec.Constants() {
+			fmt.Fprintf(out, "%-19s %d\n", c.Name+":", c.Value)
+		}
+	default:
+		return fmt.Errorf("unrecognized meta command %q", args[0])
 	}
-	return int32(v), nil
-}
-
-func plural(n int, one, many string) string {
-	if n == 1 {
-		return one
-	}
-	return many
+	return nil
 }

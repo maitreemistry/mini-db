@@ -1,7 +1,6 @@
 package repl
 
 import (
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -9,28 +8,28 @@ import (
 	"minidb/internal/exec"
 )
 
-// newTable opens a table on a fresh file in the test's temp directory and
+// newDB opens a database on a fresh file in the test's temp directory and
 // closes it when the test ends (before the directory is removed, which
 // matters on Windows).
-func newTable(t *testing.T) *exec.Table {
+func newDB(t *testing.T) *exec.DB {
 	t.Helper()
-	tbl, err := exec.Open(filepath.Join(t.TempDir(), "test.db"))
+	db, err := exec.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
-		t.Fatalf("open table: %v", err)
+		t.Fatalf("open db: %v", err)
 	}
 	t.Cleanup(func() {
-		if err := tbl.Close(); err != nil {
-			t.Errorf("close table: %v", err)
+		if err := db.Close(); err != nil {
+			t.Errorf("close db: %v", err)
 		}
 	})
-	return tbl
+	return db
 }
 
 // run feeds input to the REPL and returns everything it printed.
 func run(t *testing.T, input string) string {
 	t.Helper()
 	var out strings.Builder
-	if err := Run(strings.NewReader(input), &out, newTable(t)); err != nil {
+	if err := Run(strings.NewReader(input), &out, newDB(t)); err != nil {
 		t.Fatalf("Run returned error: %v", err)
 	}
 	return out.String()
@@ -43,6 +42,8 @@ func session(parts ...string) string {
 	return Prompt + strings.Join(parts, Prompt)
 }
 
+const createUsers = "CREATE TABLE users (id INT, name TEXT(32), PRIMARY KEY (id))"
+
 func TestREPL(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -50,49 +51,59 @@ func TestREPL(t *testing.T) {
 		want  string
 	}{
 		{
-			name:  "insert then select",
-			input: "insert 1 alice alice@example.com\nselect\n.exit\n",
-			want:  session("Inserted 1 row.\n", "(1, alice, alice@example.com)\n(1 row)\n", ""),
+			name:  "create table",
+			input: createUsers + "\n.exit\n",
+			want:  session("Created table users.\n", ""),
 		},
 		{
-			name:  "select sorts by id",
-			input: "insert 2 b b@x\ninsert -1 c c@x\ninsert 1 a a@x\nselect\n.exit\n",
-			want: session("Inserted 1 row.\n", "Inserted 1 row.\n", "Inserted 1 row.\n",
-				"(-1, c, c@x)\n(1, a, a@x)\n(2, b, b@x)\n(3 rows)\n", ""),
+			name:  "create, list, drop, list",
+			input: createUsers + "\nCREATE TABLE a (k INT, PRIMARY KEY (k));\n.tables\nDROP TABLE users\n.tables\n.exit\n",
+			want: session("Created table users.\n", "Created table a.\n", "a\nusers\n",
+				"Dropped table users.\n", "a\n", ""),
 		},
 		{
-			name:  "duplicate id is rejected",
-			input: "insert 1 a a@x\ninsert 1 b b@x\nselect\n.exit\n",
-			want:  session("Inserted 1 row.\n", "Error: id 1: duplicate key\n", "(1, a, a@x)\n(1 row)\n", ""),
+			name:  "tables on an empty database",
+			input: ".tables\n.exit\n",
+			want:  session("", ""),
 		},
 		{
-			name:  "btree on empty table",
-			input: ".btree\n.exit\n",
-			want:  session("leaf page 1 (0 cells)\n", ""),
+			name:  "schema of one table",
+			input: "create table T (Name text, ID int, primary key (id))\n.schema t\n.schema T\n.exit\n",
+			want: session("Created table t.\n",
+				"CREATE TABLE t (name TEXT(255), id INT, PRIMARY KEY (id));\n",
+				"CREATE TABLE t (name TEXT(255), id INT, PRIMARY KEY (id));\n", ""),
 		},
 		{
-			name:  "btree shows sorted ids",
-			input: "insert 3 a a@x\ninsert -2 b b@x\ninsert 1 c c@x\n.btree\n.exit\n",
-			want: session("Inserted 1 row.\n", "Inserted 1 row.\n", "Inserted 1 row.\n",
-				"leaf page 1 (3 cells)\n  - -2\n  - 1\n  - 3\n", ""),
+			name:  "schema of all tables",
+			input: createUsers + "\nCREATE TABLE a (k INT, PRIMARY KEY (k))\n.schema\n.exit\n",
+			want: session("Created table users.\n", "Created table a.\n",
+				"CREATE TABLE a (k INT, PRIMARY KEY (k));\nCREATE TABLE users (id INT, name TEXT(32), PRIMARY KEY (id));\n", ""),
+		},
+		{
+			name:  "btree of an empty table",
+			input: createUsers + "\n.btree users\n.exit\n",
+			want:  session("Created table users.\n", "leaf page 2 (0 cells)\n", ""),
 		},
 		{
 			name:  "constants",
 			input: ".constants\n.exit\n",
-			want: session("row size:         299\n"+
-				"leaf header size: 10\n"+
-				"leaf cell size:   307\n"+
-				"max leaf cells:   13\n", ""),
+			want: session("page size:          4096\n"+
+				"leaf header size:   10\n"+
+				"internal cell size: 12\n"+
+				"max internal keys:  340\n"+
+				"max row size:       1354\n"+
+				"max columns:        16\n"+
+				"catalog row size:   704\n", ""),
 		},
 		{
-			name:  "select on empty table",
-			input: "select\n.exit\n",
-			want:  session("(0 rows)\n", ""),
+			name:  "help",
+			input: ".help\n.exit\n",
+			want:  session(helpText, ""),
 		},
 		{
 			name:  "end of input without .exit",
-			input: "select\n",
-			want:  session("(0 rows)\n", "\n"),
+			input: ".tables\n",
+			want:  session("", "\n"),
 		},
 		{
 			name:  "empty input",
@@ -101,39 +112,18 @@ func TestREPL(t *testing.T) {
 		},
 		{
 			name:  "nothing runs after .exit",
-			input: ".exit\ninsert 1 a b\n",
+			input: ".exit\n" + createUsers + "\n",
 			want:  session(""),
 		},
 		{
 			name:  "blank lines are skipped",
-			input: "\n   \nselect\n.exit\n",
-			want:  session("", "", "(0 rows)\n", ""),
+			input: "\n   \n.tables\n.exit\n",
+			want:  session("", "", "", ""),
 		},
 		{
-			name:  "help",
-			input: ".help\n.exit\n",
-			want:  session(helpText, ""),
-		},
-		{
-			name:  "surrounding spaces and tabs are ignored",
-			input: "  insert   1 \t a   a@x  \n  select \n  .exit  \n",
-			want:  session("Inserted 1 row.\n", "(1, a, a@x)\n(1 row)\n", ""),
-		},
-		{
-			name:  "string lengths at max are accepted",
-			input: "insert 1 " + strings.Repeat("u", 32) + " " + strings.Repeat("e", 255) + "\nselect\n.exit\n",
-			want: session("Inserted 1 row.\n",
-				"(1, "+strings.Repeat("u", 32)+", "+strings.Repeat("e", 255)+")\n(1 row)\n", ""),
-		},
-		{
-			name:  "username one byte over max is rejected",
-			input: "insert 1 " + strings.Repeat("u", 33) + " e\nselect\n.exit\n",
-			want:  session("Error: username is 33 bytes, max 32: text too long\n", "(0 rows)\n", ""),
-		},
-		{
-			name:  "email one byte over max is rejected",
-			input: "insert 1 u " + strings.Repeat("e", 256) + "\nselect\n.exit\n",
-			want:  session("Error: email is 256 bytes, max 255: text too long\n", "(0 rows)\n", ""),
+			name:  "surrounding spaces are ignored",
+			input: "   " + createUsers + "   \n  .tables  \n  .exit  \n",
+			want:  session("Created table users.\n", "users\n", ""),
 		},
 	}
 	for _, tt := range tests {
@@ -145,67 +135,35 @@ func TestREPL(t *testing.T) {
 	}
 }
 
-func TestInsertID(t *testing.T) {
-	tests := []struct {
-		id      string
-		wantErr bool
-	}{
-		{"0", false},
-		{"42", false},
-		{"-5", false},
-		{"+7", false},
-		{"2147483647", false},  // max int32
-		{"-2147483648", false}, // min int32
-		{"2147483648", true},   // max int32 + 1
-		{"-2147483649", true},  // min int32 - 1
-		{"3000000000", true},
-		{"abc", true},
-		{"1.5", true},
-		{"0x10", true},
-		{"12abc", true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.id, func(t *testing.T) {
-			got := run(t, "insert "+tt.id+" user u@x\nselect\n.exit\n")
-			var want string
-			if tt.wantErr {
-				want = session(
-					`Error: invalid id "`+tt.id+`": must be an integer from -2147483648 to 2147483647`+"\n",
-					"(0 rows)\n", "")
-			} else {
-				// Printing goes through int32, so "+7" comes back as "7".
-				id := strings.TrimPrefix(tt.id, "+")
-				want = session("Inserted 1 row.\n", "("+id+", user, u@x)\n(1 row)\n", "")
-			}
-			if got != want {
-				t.Errorf("\n got: %q\nwant: %q", got, want)
-			}
-		})
-	}
-}
-
 // Errors are printed and the loop keeps going: each case is followed by a
-// working insert and select to prove the REPL is still running.
+// working command to prove the REPL is still running.
 func TestErrorsKeepREPLRunning(t *testing.T) {
 	tests := []struct {
 		name    string
 		command string
 		wantErr string
 	}{
-		{"unknown command", "foo", `Error: unrecognized command "foo"`},
-		{"unknown command with args", "update 1 a b", `Error: unrecognized command "update"`},
-		{"commands are case-sensitive", "SELECT", `Error: unrecognized command "SELECT"`},
-		{"unknown meta command", ".tables", `Error: unrecognized meta command ".tables"`},
-		{"meta command with args", ".btree users", `Error: unrecognized meta command ".btree users"`},
-		{"insert with too few args", "insert 1 alice", "Error: usage: insert <id> <username> <email>"},
-		{"insert with too many args", "insert 1 a b c", "Error: usage: insert <id> <username> <email>"},
-		{"insert with no args", "insert", "Error: usage: insert <id> <username> <email>"},
-		{"select with args", "select *", "Error: usage: select"},
+		{"parse error", "SELEC * FROM t", `Error: line 1, column 1: expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT or ROLLBACK), found identifier "selec"`},
+		{"parse error position", "SELECT * FORM t", `Error: line 1, column 10: expected FROM, found identifier "form"`},
+		{"unterminated string", "SELECT * FROM t WHERE a = 'x", "Error: line 1, column 27: expected a closing ' for the string starting here, found end of input"},
+		{"unknown table", "DROP TABLE nope", "Error: no such table: nope"},
+		{"bad schema", "CREATE TABLE u (id INT)", "Error: table u needs a PRIMARY KEY: invalid table definition"},
+		{"existing table", createUsers, "Error: table already exists: users"},
+		{"statement not supported yet", "BEGIN", "Error: BEGIN: not supported yet"},
+		{"executor error", "INSERT INTO users VALUES (3000000000, 'x')", "Error: integer out of range: 3000000000"},
+		{"duplicate primary key", "INSERT INTO users VALUES (1, 'a')", "Error: primary key 1 in users: duplicate key"},
+		{"unknown meta command", ".foo", `Error: unrecognized meta command ".foo"`},
+		{"schema of unknown table", ".schema nope", "Error: no such table: nope"},
+		{"btree of unknown table", ".btree nope", "Error: no such table: nope"},
+		{"btree without a table", ".btree", "Error: usage: .btree <table>"},
+		{"schema with two args", ".schema a b", "Error: usage: .schema [table]"},
+		{"tables with an arg", ".tables x", "Error: usage: .tables"},
+		{"exit with an argument", ".exit now", "Error: usage: .exit"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := run(t, tt.command+"\ninsert 1 a a@x\nselect\n.exit\n")
-			want := session(tt.wantErr+"\n", "Inserted 1 row.\n", "(1, a, a@x)\n(1 row)\n", "")
+			got := run(t, createUsers+"\nINSERT INTO users VALUES (1, 'x')\n"+tt.command+"\n.tables\n.exit\n")
+			want := session("Created table users.\n", "Inserted 1 row.\n", tt.wantErr+"\n", "users\n", "")
 			if got != want {
 				t.Errorf("\n got: %q\nwant: %q", got, want)
 			}
@@ -220,26 +178,22 @@ func TestWindowsLineEndings(t *testing.T) {
 		want  string
 	}{
 		{
-			// The email is the last field on the line, so a leftover '\r'
-			// would end up stored in it and printed.
+			// A leftover '\r' would end up in the last token or break the
+			// parse, so a clean result proves it was trimmed.
 			name:  "CRLF on every line",
-			input: "insert 1 alice alice@example.com\r\nselect\r\n.exit\r\n",
-			want:  session("Inserted 1 row.\n", "(1, alice, alice@example.com)\n(1 row)\n", ""),
+			input: createUsers + "\r\n.schema users\r\n.exit\r\n",
+			want: session("Created table users.\n",
+				"CREATE TABLE users (id INT, name TEXT(32), PRIMARY KEY (id));\n", ""),
 		},
 		{
 			name:  "CRLF with no final newline",
-			input: "insert 1 a a@x\r\nselect",
-			want:  session("Inserted 1 row.\n", "(1, a, a@x)\n(1 row)\n", "\n"),
+			input: createUsers + "\r\n.tables",
+			want:  session("Created table users.\n", "users\n", "\n"),
 		},
 		{
 			name:  "meta commands with CRLF",
 			input: ".help\r\n.exit\r\n",
 			want:  session(helpText, ""),
-		},
-		{
-			name:  "email at max length with CRLF",
-			input: "insert 1 u " + strings.Repeat("e", 255) + "\r\nselect\r\n.exit\r\n",
-			want:  session("Inserted 1 row.\n", "(1, u, "+strings.Repeat("e", 255)+")\n(1 row)\n", ""),
 		},
 	}
 	for _, tt := range tests {
@@ -252,33 +206,68 @@ func TestWindowsLineEndings(t *testing.T) {
 }
 
 func TestLineTooLong(t *testing.T) {
-	input := "insert 1 a " + strings.Repeat("e", maxLineBytes) + "\n"
+	input := "SELECT " + strings.Repeat("a", maxLineBytes) + " FROM t\n"
 	var out strings.Builder
-	if err := Run(strings.NewReader(input), &out, newTable(t)); err == nil {
+	if err := Run(strings.NewReader(input), &out, newDB(t)); err == nil {
 		t.Fatal("Run with an over-long line: want an error, got nil")
 	}
 }
 
-// The 14th row no longer fits in one leaf: the root splits and .btree
-// shows two leaves under it.
-func TestBTreeAfterSplit(t *testing.T) {
-	var in strings.Builder
-	var want []string
-	for id := 1; id <= 14; id++ {
-		fmt.Fprintf(&in, "insert %d u u@x\n", id)
-		want = append(want, "Inserted 1 row.\n")
+func TestQueryOutput(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name: "aligned table, numbers right, text left",
+			input: createUsers + "\n" +
+				"INSERT INTO users VALUES (1, 'alice')\n" +
+				"INSERT INTO users (name, id) VALUES ('bo', -100)\n" +
+				"SELECT * FROM users\n.exit\n",
+			want: session("Created table users.\n", "Inserted 1 row.\n", "Inserted 1 row.\n",
+				"   id | name\n"+
+					"------+-------\n"+
+					" -100 | bo\n"+
+					"    1 | alice\n"+
+					"(2 rows)\n", ""),
+		},
+		{
+			name:  "empty result",
+			input: createUsers + "\nSELECT name FROM users WHERE id = 5\n.exit\n",
+			want: session("Created table users.\n",
+				" name\n------\n(0 rows)\n", ""),
+		},
+		{
+			name: "one row, header wider than values",
+			input: "CREATE TABLE t (id INT, description TEXT(40), PRIMARY KEY (id))\n" +
+				"INSERT INTO t VALUES (7, 'x')\nSELECT description, id FROM t\n.exit\n",
+			want: session("Created table t.\n", "Inserted 1 row.\n",
+				" description | id\n"+
+					"-------------+----\n"+
+					" x           |  7\n"+
+					"(1 row)\n", ""),
+		},
+		{
+			name: "non-ASCII text lines up by characters",
+			input: createUsers + "\nINSERT INTO users VALUES (1, 'héllo')\nINSERT INTO users VALUES (2, 'ab')\n" +
+				"SELECT name FROM users\n.exit\n",
+			want: session("Created table users.\n", "Inserted 1 row.\n", "Inserted 1 row.\n",
+				" name\n-------\n héllo\n ab\n(2 rows)\n", ""),
+		},
+		{
+			name: "update and delete messages",
+			input: createUsers + "\nINSERT INTO users VALUES (1, 'a')\nINSERT INTO users VALUES (2, 'b')\n" +
+				"UPDATE users SET name = 'z'\nDELETE FROM users WHERE id = 1\nDELETE FROM users WHERE id = 1\n.exit\n",
+			want: session("Created table users.\n", "Inserted 1 row.\n", "Inserted 1 row.\n",
+				"Updated 2 rows.\n", "Deleted 1 row.\n", "Deleted 0 rows.\n", ""),
+		},
 	}
-	in.WriteString(".btree\n.exit\n")
-	tree := "internal page 1 (1 keys)\n  leaf page 2 (7 cells)\n"
-	for id := 1; id <= 7; id++ {
-		tree += fmt.Sprintf("    - %d\n", id)
-	}
-	tree += "  key 7\n  leaf page 3 (7 cells)\n"
-	for id := 8; id <= 14; id++ {
-		tree += fmt.Sprintf("    - %d\n", id)
-	}
-	want = append(want, tree, "")
-	if got := run(t, in.String()); got != session(want...) {
-		t.Errorf("\n got: %q\nwant: %q", got, session(want...))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := run(t, tt.input); got != tt.want {
+				t.Errorf("\n got: %q\nwant: %q", got, tt.want)
+			}
+		})
 	}
 }

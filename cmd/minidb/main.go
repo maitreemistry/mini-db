@@ -25,18 +25,18 @@ func main() {
 // it out of this function guarantees the deferred Close (which saves the
 // data) always runs.
 func run(path string) (err error) {
-	table, err := exec.Open(path)
+	db, err := exec.Open(path)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		// Report a failed Close (data not saved) unless an earlier error
 		// is already being returned.
-		if cerr := table.Close(); err == nil {
+		if cerr := db.Close(); err == nil {
 			err = cerr
 		}
 	}()
-	return repl.Run(os.Stdin, os.Stdout, table)
+	return repl.Run(os.Stdin, os.Stdout, db)
 }
 
 // banner returns the greeting printed when the program starts.
