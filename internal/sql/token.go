@@ -41,7 +41,7 @@ var keywords = map[string]bool{
 	"VALUES": true, "CREATE": true, "TABLE": true, "PRIMARY": true, "KEY": true,
 	"INT": true, "TEXT": true, "UPDATE": true, "SET": true, "DELETE": true,
 	"DROP": true, "AND": true, "OR": true, "NOT": true, "BEGIN": true,
-	"COMMIT": true, "ROLLBACK": true,
+	"COMMIT": true, "ROLLBACK": true, "INDEX": true, "ON": true, "EXPLAIN": true,
 }
 
 // Token is one lexical unit of SQL, with the position where it starts.

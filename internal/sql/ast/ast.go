@@ -89,6 +89,19 @@ type Delete struct {
 	Where Expr
 }
 
+// CreateIndex is CREATE INDEX name ON table (column).
+type CreateIndex struct {
+	Name   string
+	Table  string
+	Column string
+}
+
+// Explain is EXPLAIN followed by a SELECT, UPDATE or DELETE: it shows how
+// the statement would read the table, without running it.
+type Explain struct {
+	Stmt Statement // a *Select, *Update or *Delete
+}
+
 // DropTable is DROP TABLE name.
 type DropTable struct {
 	Name string
@@ -107,6 +120,8 @@ func (*Select) statementNode()      {}
 func (*Update) statementNode()      {}
 func (*Delete) statementNode()      {}
 func (*DropTable) statementNode()   {}
+func (*CreateIndex) statementNode() {}
+func (*Explain) statementNode()     {}
 func (*Begin) statementNode()       {}
 func (*Commit) statementNode()      {}
 func (*Rollback) statementNode()    {}
@@ -158,9 +173,13 @@ func (s *Update) String() string {
 
 func (s *Delete) String() string    { return "DELETE FROM " + s.Table + whereString(s.Where) }
 func (s *DropTable) String() string { return "DROP TABLE " + s.Name }
-func (*Begin) String() string       { return "BEGIN" }
-func (*Commit) String() string      { return "COMMIT" }
-func (*Rollback) String() string    { return "ROLLBACK" }
+func (s *CreateIndex) String() string {
+	return "CREATE INDEX " + s.Name + " ON " + s.Table + " (" + s.Column + ")"
+}
+func (s *Explain) String() string { return "EXPLAIN " + s.Stmt.String() }
+func (*Begin) String() string     { return "BEGIN" }
+func (*Commit) String() string    { return "COMMIT" }
+func (*Rollback) String() string  { return "ROLLBACK" }
 
 func whereString(e Expr) string {
 	if e == nil {

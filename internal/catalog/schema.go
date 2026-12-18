@@ -23,6 +23,8 @@ var (
 	ErrTableNotFound = errors.New("no such table")
 	ErrBadSchema     = errors.New("invalid table definition")
 	ErrCorrupt       = errors.New("corrupt catalog")
+	ErrIndexExists   = errors.New("index already exists")
+	ErrBadIndex      = errors.New("invalid index definition")
 )
 
 // ColumnType is a column's type. The values are the on-disk type codes.
@@ -102,15 +104,20 @@ func (s *TableSchema) SQL() string {
 	return "CREATE TABLE " + s.Name + " (" + strings.Join(parts, ", ") + ")"
 }
 
-// IndexSchema describes a secondary index on one column of a table.
-// Indexes are created from Phase 8 on; the catalog already stores and
-// loads them so that dropping a table can remove its indexes.
+// IndexSchema describes a secondary index on one column of a table. Its
+// B+ tree has valueSize 0: the key alone (btree.IndexKey) holds the
+// indexed value's colKey and the row's primary key.
 type IndexSchema struct {
 	ID      uint64
 	Name    string
 	Root    uint32
 	TableID uint64
 	Column  int // indexed column number in the table
+}
+
+// SQL returns the CREATE INDEX statement for the index on table t.
+func (ix *IndexSchema) SQL(t *TableSchema) string {
+	return "CREATE INDEX " + ix.Name + " ON " + t.Name + " (" + t.Columns[ix.Column].Name + ")"
 }
 
 // validateTable checks a table definition against the format's limits and

@@ -353,20 +353,15 @@ func TestCatalogSurvivesReopen(t *testing.T) {
 func TestDropTable(t *testing.T) {
 	path := dbPath(t)
 	c, p := openCatalog(t, path)
-	mustCreate(t, c, "a", []Column{{Name: "id", Type: TypeInt}}, "id")
-	b := mustCreate(t, c, "b", usersCols, "id")
+	mustCreate(t, c, "a", usersCols, "id")
+	mustCreate(t, c, "b", usersCols, "id")
 	mustCreate(t, c, "c", []Column{{Name: "id", Type: TypeInt}}, "id")
 
-	// Give b an index row directly (CREATE INDEX comes later), plus an
-	// index of another table that must survive.
-	bIdx := &IndexSchema{ID: 4, Name: "b_email", Root: b.Root, TableID: b.ID, Column: 2}
-	aIdx := &IndexSchema{ID: 5, Name: "a_id", Root: 2, TableID: 1, Column: 0}
-	for _, ix := range []*IndexSchema{bIdx, aIdx} {
-		if err := c.tree.Insert(ix.ID, encodeIndex(ix)); err != nil {
-			t.Fatal(err)
-		}
+	// Give b an index, plus an index of another table that must survive.
+	if _, err := c.CreateIndex("b_email", "b", "email"); err != nil {
+		t.Fatal(err)
 	}
-	if err := c.Reload(); err != nil {
+	if _, err := c.CreateIndex("a_username", "a", "username"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -379,7 +374,7 @@ func TestDropTable(t *testing.T) {
 	if got := tableNames(c); !reflect.DeepEqual(got, []string{"a", "c"}) {
 		t.Errorf("tables after drop = %v", got)
 	}
-	if c.indexes["b_email"] != nil || c.indexes["a_id"] == nil {
+	if c.indexes["b_email"] != nil || c.indexes["a_username"] == nil {
 		t.Errorf("indexes after drop: %v", c.indexes)
 	}
 	if err := c.DropTable("b"); !errors.Is(err, ErrTableNotFound) {
@@ -395,7 +390,7 @@ func TestDropTable(t *testing.T) {
 	if got := tableNames(c); !reflect.DeepEqual(got, []string{"a", "c"}) {
 		t.Errorf("tables after reopen = %v", got)
 	}
-	if c.indexes["b_email"] != nil || c.indexes["a_id"] == nil {
+	if c.indexes["b_email"] != nil || c.indexes["a_username"] == nil {
 		t.Errorf("indexes after reopen: %v", c.indexes)
 	}
 	again := mustCreate(t, c, "b", []Column{{Name: "k", Type: TypeInt}}, "k")
@@ -406,12 +401,8 @@ func TestDropTable(t *testing.T) {
 
 func TestTableNameClashesWithIndex(t *testing.T) {
 	c, _ := openCatalog(t, dbPath(t))
-	a := mustCreate(t, c, "a", []Column{{Name: "id", Type: TypeInt}}, "id")
-	ix := &IndexSchema{ID: 2, Name: "ix", Root: a.Root, TableID: a.ID}
-	if err := c.tree.Insert(ix.ID, encodeIndex(ix)); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Reload(); err != nil {
+	mustCreate(t, c, "a", usersCols, "id")
+	if _, err := c.CreateIndex("ix", "a", "email"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.CreateTable("ix", []Column{{Name: "id", Type: TypeInt}}, "id"); !errors.Is(err, ErrTableExists) {
@@ -459,6 +450,101 @@ func TestReloadRejectsDamagedCatalog(t *testing.T) {
 			mustCreate(t, c, "users", usersCols, "id")
 			id, row := tt.row(c)
 			if err := c.tree.Insert(id, row); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Reload(); !errors.Is(err, ErrCorrupt) {
+				t.Errorf("Reload = %v, want ErrCorrupt", err)
+			}
+		})
+	}
+}
+
+func TestCreateIndex(t *testing.T) {
+	path := dbPath(t)
+	c, p := openCatalog(t, path)
+	users := mustCreate(t, c, "users", usersCols, "id")
+	mustCreate(t, c, "other", usersCols, "id")
+	ix, err := c.CreateIndex("idx_email", "users", "email")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ix.TableID != users.ID || ix.Column != 2 || ix.ID != 3 || ix.Root == 0 {
+		t.Errorf("index = %+v", ix)
+	}
+	if got := ix.SQL(users); got != "CREATE INDEX idx_email ON users (email)" {
+		t.Errorf("SQL = %q", got)
+	}
+	mustIndex := func(name, table, col string) {
+		t.Helper()
+		if _, err := c.CreateIndex(name, table, col); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustIndex("a_name", "users", "username")
+	mustIndex("o_email", "other", "email")
+
+	tests := []struct {
+		name, index, table, col string
+		wantErr                 error
+		msg                     string
+	}{
+		{"index name taken", "idx_email", "users", "username", ErrIndexExists, "index already exists: idx_email"},
+		{"table name taken", "other", "users", "username", ErrIndexExists, "other is the name of a table"},
+		{"unknown table", "ix", "nope", "email", ErrTableNotFound, "no such table: nope"},
+		{"unknown column", "ix", "users", "nope", ErrBadIndex, "no column nope in table users"},
+		{"primary key", "ix", "users", "id", ErrBadIndex, "id is the primary key of users"},
+		{"empty name", "", "users", "email", ErrBadIndex, "index name is empty"},
+		{"long name", strings.Repeat("x", 65), "users", "email", ErrBadIndex, "65 bytes, max 64"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := c.CreateIndex(tt.index, tt.table, tt.col)
+			if !errors.Is(err, tt.wantErr) || !strings.Contains(err.Error(), tt.msg) {
+				t.Errorf("error = %v, want %v containing %q", err, tt.wantErr, tt.msg)
+			}
+		})
+	}
+	// A table can't take an index's name either.
+	if _, err := c.CreateTable("a_name", usersCols, "id"); !errors.Is(err, ErrTableExists) {
+		t.Errorf("CREATE TABLE a_name = %v, want ErrTableExists", err)
+	}
+
+	indexNames := func() []string {
+		var names []string
+		for _, ix := range c.Indexes("users") {
+			names = append(names, ix.Name)
+		}
+		return names
+	}
+	if got := indexNames(); !reflect.DeepEqual(got, []string{"a_name", "idx_email"}) {
+		t.Errorf("Indexes(users) = %v", got)
+	}
+	if got := c.Indexes("nope"); got != nil {
+		t.Errorf("Indexes(nope) = %v", got)
+	}
+	closePager(t, p)
+
+	c, _ = openCatalog(t, path)
+	if got := indexNames(); !reflect.DeepEqual(got, []string{"a_name", "idx_email"}) {
+		t.Errorf("Indexes(users) after reopen = %v", got)
+	}
+	if got := c.Indexes("other"); len(got) != 1 || got[0].Name != "o_email" {
+		t.Errorf("Indexes(other) after reopen = %v", got)
+	}
+}
+
+// An index row that points at a missing table, a missing column or the
+// primary key can't come from CreateIndex, so Reload rejects it.
+func TestReloadRejectsBadIndexRows(t *testing.T) {
+	for name, ix := range map[string]*IndexSchema{
+		"missing table":  {ID: 9, Name: "ix", Root: 2, TableID: 7, Column: 1},
+		"missing column": {ID: 9, Name: "ix", Root: 2, TableID: 1, Column: 3},
+		"primary key":    {ID: 9, Name: "ix", Root: 2, TableID: 1, Column: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, _ := openCatalog(t, dbPath(t))
+			mustCreate(t, c, "users", usersCols, "id")
+			if err := c.tree.Insert(ix.ID, encodeIndex(ix)); err != nil {
 				t.Fatal(err)
 			}
 			if err := c.Reload(); !errors.Is(err, ErrCorrupt) {

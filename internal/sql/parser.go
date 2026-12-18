@@ -141,7 +141,13 @@ func (p *parser) statement() (ast.Statement, error) {
 	if tok.Kind == TokKeyword {
 		switch tok.Text {
 		case "CREATE":
+			p.advance()
+			if p.isKeyword("INDEX") {
+				return p.createIndex()
+			}
 			return p.createTable()
+		case "EXPLAIN":
+			return p.explain()
 		case "INSERT":
 			return p.insert()
 		case "SELECT":
@@ -163,13 +169,62 @@ func (p *parser) statement() (ast.Statement, error) {
 			return &ast.Rollback{}, nil
 		}
 	}
-	return nil, p.errorAt(tok, "a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT or ROLLBACK)")
+	return nil, p.errorAt(tok, "a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, EXPLAIN, BEGIN, COMMIT or ROLLBACK)")
 }
 
-func (p *parser) createTable() (*ast.CreateTable, error) {
-	p.advance() // CREATE
-	if err := p.expectKeyword("TABLE"); err != nil {
+// explain parses EXPLAIN <SELECT | UPDATE | DELETE>. Only statements that
+// read rows through a plan can be explained.
+func (p *parser) explain() (*ast.Explain, error) {
+	p.advance() // EXPLAIN
+	var stmt ast.Statement
+	var err error
+	switch {
+	case p.isKeyword("SELECT"):
+		stmt, err = p.selectStmt()
+	case p.isKeyword("UPDATE"):
+		stmt, err = p.update()
+	case p.isKeyword("DELETE"):
+		stmt, err = p.delete()
+	default:
+		return nil, p.errorAt(p.peek(), "SELECT, UPDATE or DELETE after EXPLAIN")
+	}
+	if err != nil {
 		return nil, err
+	}
+	return &ast.Explain{Stmt: stmt}, nil
+}
+
+// createIndex parses INDEX name ON table (column); CREATE is consumed.
+func (p *parser) createIndex() (*ast.CreateIndex, error) {
+	p.advance() // INDEX
+	name, err := p.name("an index name")
+	if err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("ON"); err != nil {
+		return nil, err
+	}
+	table, err := p.name("a table name")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(TokLParen, `"("`); err != nil {
+		return nil, err
+	}
+	column, err := p.name("a column name")
+	if err != nil {
+		return nil, err
+	}
+	if _, err := p.expect(TokRParen, `")"`); err != nil {
+		return nil, err
+	}
+	return &ast.CreateIndex{Name: name, Table: table, Column: column}, nil
+}
+
+// createTable parses TABLE name (...); CREATE is consumed.
+func (p *parser) createTable() (*ast.CreateTable, error) {
+	if !p.acceptKeyword("TABLE") {
+		return nil, p.errorAt(p.peek(), "TABLE or INDEX")
 	}
 	name, err := p.name("a table name")
 	if err != nil {

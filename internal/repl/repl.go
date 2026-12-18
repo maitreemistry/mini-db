@@ -24,11 +24,13 @@ const helpText = `Enter one SQL statement per line, for example:
   UPDATE users SET name = 'bob' WHERE id = 1
   DELETE FROM users WHERE id = 1
   DROP TABLE users
+  CREATE INDEX idx_name ON users (name)
+  EXPLAIN SELECT * FROM users WHERE name = 'bob'
 Each statement commits on its own, unless inside BEGIN ... COMMIT
 (or ROLLBACK to undo the whole transaction).
 Meta commands:
   .tables              list the tables
-  .schema [table]      show the CREATE TABLE statement of one or all tables
+  .schema [table]      show the CREATE TABLE and CREATE INDEX statements
   .btree <table>       print a table's B+ tree
   .constants           print storage layout constants
   .help                show this help
