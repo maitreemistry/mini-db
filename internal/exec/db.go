@@ -13,8 +13,11 @@ import (
 	"minidb/internal/storage"
 )
 
-// ErrNotSupported is returned for statements the executor can't run yet.
-var ErrNotSupported = errors.New("not supported yet")
+// Transaction control errors, from the pager. Check them with errors.Is.
+var (
+	ErrTxnOpen = storage.ErrTxnOpen // BEGIN inside a transaction
+	ErrNoTxn   = storage.ErrNoTxn   // COMMIT or ROLLBACK outside one
+)
 
 // DB is an open database: the pager underneath and the catalog of tables.
 type DB struct {
@@ -23,6 +26,10 @@ type DB struct {
 	// forceFullScan makes every statement ignore the planner and scan the
 	// whole table. Tests use it to check each plan against a full scan.
 	forceFullScan bool
+	// changeHook, when set, runs before UPDATE or DELETE changes its i-th
+	// row; an error fails the statement there. Tests use it to make a
+	// statement fail halfway, after it has already changed pages.
+	changeHook func(i int) error
 }
 
 // Open opens (or creates) the database file at path.
@@ -36,10 +43,18 @@ func Open(path string) (*DB, error) {
 		// Close the file before failing (Windows can't delete open files).
 		return nil, errors.Join(fmt.Errorf("open %s: %w", path, err), p.Close())
 	}
+	// A new file's header and empty catalog are changes made without
+	// Begin. Commit them now, so every statement starts with nothing
+	// pending (and a new database is durable as soon as Open returns).
+	if err := p.Commit(); err != nil {
+		return nil, errors.Join(fmt.Errorf("open %s: %w", path, err), p.Close())
+	}
 	return &DB{pager: p, catalog: c}, nil
 }
 
-// Close saves every change to disk and closes the file.
+// Close closes the database. An open transaction is rolled back, as if
+// the program had stopped; everything committed is checkpointed into the
+// .db file.
 func (db *DB) Close() error {
 	return db.pager.Close()
 }
@@ -55,7 +70,76 @@ type Result struct {
 }
 
 // Execute runs one parsed statement.
+//
+// BEGIN, COMMIT and ROLLBACK control an explicit transaction. Any other
+// statement outside one runs in its own transaction (auto-commit): it is
+// committed if it succeeds and rolled back if it fails, so a statement
+// either happens completely or not at all. Inside an explicit
+// transaction, a failing statement rolls back the whole transaction, and
+// the error says so.
 func (db *DB) Execute(stmt ast.Statement) (*Result, error) {
+	switch stmt.(type) {
+	case *ast.Begin:
+		if err := db.pager.Begin(); err != nil {
+			return nil, err
+		}
+		return &Result{Message: "Transaction started."}, nil
+	case *ast.Commit:
+		// The pager's Commit outside a transaction would commit the
+		// implicit one; for the user that's an error that changes nothing.
+		if !db.pager.InTxn() {
+			return nil, ErrNoTxn
+		}
+		if err := db.pager.Commit(); err != nil {
+			return nil, err
+		}
+		return &Result{Message: "Committed."}, nil
+	case *ast.Rollback:
+		if err := db.rollback(); err != nil {
+			return nil, err
+		}
+		return &Result{Message: "Rolled back."}, nil
+	}
+
+	if db.pager.InTxn() {
+		res, err := db.run(stmt)
+		if err != nil {
+			if rbErr := db.rollback(); rbErr != nil {
+				return nil, errors.Join(err, rbErr)
+			}
+			return nil, fmt.Errorf("%w (transaction rolled back)", err)
+		}
+		return res, nil
+	}
+
+	if err := db.pager.Begin(); err != nil {
+		return nil, err
+	}
+	res, err := db.run(stmt)
+	if err != nil {
+		return nil, errors.Join(err, db.rollback())
+	}
+	// A SELECT touched no pages, so this Commit writes nothing.
+	if err := db.pager.Commit(); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// rollback rolls back the pager's transaction, then reloads the catalog
+// cache, which may hold tables created or dropped in the transaction.
+func (db *DB) rollback() error {
+	if err := db.pager.Rollback(); err != nil {
+		return err
+	}
+	if err := db.catalog.Reload(); err != nil {
+		return fmt.Errorf("reload catalog after rollback: %w", err)
+	}
+	return nil
+}
+
+// run executes one statement other than BEGIN, COMMIT or ROLLBACK.
+func (db *DB) run(stmt ast.Statement) (*Result, error) {
 	switch s := stmt.(type) {
 	case *ast.CreateTable:
 		return db.createTable(s)
@@ -72,8 +156,6 @@ func (db *DB) Execute(stmt ast.Statement) (*Result, error) {
 		return db.update(s)
 	case *ast.Delete:
 		return db.delete(s)
-	case *ast.Begin, *ast.Commit, *ast.Rollback:
-		return nil, fmt.Errorf("%s: %w", stmt, ErrNotSupported)
 	}
 	return nil, fmt.Errorf("unknown statement %T", stmt)
 }

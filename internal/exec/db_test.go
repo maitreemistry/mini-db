@@ -286,16 +286,6 @@ func TestDumpTree(t *testing.T) {
 	}
 }
 
-func TestStatementsNotSupportedYet(t *testing.T) {
-	db := openDB(t, dbPath(t))
-	mustRun(t, db, "CREATE TABLE t (id INT, PRIMARY KEY (id))")
-	for _, src := range []string{"BEGIN", "COMMIT", "ROLLBACK"} { // Phase 7
-		if _, err := run(t, db, src); !errors.Is(err, ErrNotSupported) {
-			t.Errorf("%s: %v, want ErrNotSupported", src, err)
-		}
-	}
-}
-
 func TestOpenRejectsBadFiles(t *testing.T) {
 	t.Run("not a database", func(t *testing.T) {
 		path := dbPath(t)

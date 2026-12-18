@@ -24,6 +24,8 @@ const helpText = `Enter one SQL statement per line, for example:
   UPDATE users SET name = 'bob' WHERE id = 1
   DELETE FROM users WHERE id = 1
   DROP TABLE users
+Each statement commits on its own, unless inside BEGIN ... COMMIT
+(or ROLLBACK to undo the whole transaction).
 Meta commands:
   .tables              list the tables
   .schema [table]      show the CREATE TABLE statement of one or all tables
