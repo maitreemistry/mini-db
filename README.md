@@ -45,8 +45,8 @@ The project is built in eight phases. Each phase starts only after every test in
 | 3 | B+ tree leaf nodes | done |
 | 4 | Node splitting and internal nodes | done |
 | 5 | SQL tokenizer and parser | done |
-| 6 | Catalog and executor (`CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`) | planned |
-| 7 | Transactions with a write-ahead log and crash recovery | planned |
+| 6 | Catalog and executor (`CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`) | done |
+| 7 | Transactions with a write-ahead log and crash recovery | done |
 | 8 | Secondary indexes, `EXPLAIN` and benchmarks | planned |
 
 ## Try it
@@ -59,23 +59,44 @@ go test ./...
 go run ./cmd/minidb test.db
 ```
 
-At this stage the REPL works on a single fixed table (`id`, `username`, `email`) with simple commands. Rows are stored in a B+ tree keyed by `id`, so `select` returns them in id order:
+The REPL takes one SQL statement per line. Tables can have up to 16 `INT` and `TEXT(n)` columns, with an `INT` primary key:
 
 ```
-minidb> insert 2 bob bob@example.com
+minidb> CREATE TABLE users (id INT, name TEXT(32), city TEXT(32), PRIMARY KEY (id))
+Created table users.
+minidb> INSERT INTO users VALUES (2, 'bob', 'Surat')
 Inserted 1 row.
-minidb> insert 1 alice alice@example.com
+minidb> INSERT INTO users VALUES (1, 'alice', 'Pune')
 Inserted 1 row.
-minidb> select
-(1, alice, alice@example.com)
-(2, bob, bob@example.com)
+minidb> INSERT INTO users VALUES (3, 'chitra', 'Pune')
+Inserted 1 row.
+minidb> SELECT name, city FROM users WHERE id >= 2
+ name   | city
+--------+-------
+ bob    | Surat
+ chitra | Pune
 (2 rows)
+minidb> BEGIN
+Transaction started.
+minidb> DELETE FROM users WHERE city = 'Pune'
+Deleted 2 rows.
+minidb> ROLLBACK
+Rolled back.
+minidb> SELECT * FROM users
+ id | name   | city
+----+--------+-------
+  1 | alice  | Pune
+  2 | bob    | Surat
+  3 | chitra | Pune
+(3 rows)
 minidb> .exit
 ```
 
-Rows are saved to `test.db` when you exit, and are still there the next time you open the same file. `.btree` prints the tree's pages and `.constants` prints the storage layout sizes; `.help` lists every command.
+`UPDATE ... SET ... WHERE` and `DROP TABLE` work too. Each table is a B+ tree keyed by its primary key, so rows come back in key order. The planner reads as few rows as it can: `WHERE id = 2` looks up one key, `WHERE id >= 2` scans only a range of keys, and any other condition scans the whole table.
 
-The SQL tokenizer and parser (phase 5) are finished and tested on their own: they turn `CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `DROP TABLE` and `BEGIN` / `COMMIT` / `ROLLBACK` into a syntax tree, and report errors with a line and column. The REPL switches from the simple commands to SQL in phase 6, when the executor arrives.
+Each statement commits on its own, unless it runs inside `BEGIN` ... `COMMIT`; `ROLLBACK` undoes the whole transaction. A statement that fails leaves no partial changes. A commit is durable once it returns: it is first written to a write-ahead log (`test.db-wal`) and fsynced, and copied into `test.db` later. If the program crashes or the power goes out, the next open replays every committed transaction from the log and discards anything incomplete or damaged.
+
+Meta commands: `.tables` lists the tables, `.schema` shows their `CREATE TABLE` statements, `.btree <table>` prints a table's tree pages, `.constants` prints the storage layout sizes, and `.help` lists everything.
 
 ## Project layout
 
@@ -84,9 +105,9 @@ cmd/minidb/          entry point
 internal/repl/       read-eval-print loop and meta commands
 internal/sql/        SQL tokenizer and recursive-descent parser
 internal/sql/ast/    syntax tree types
-internal/exec/       row encoding, planner and executor
-internal/catalog/    table and index schemas (phase 6)
+internal/exec/       row encoding, query planner and executor
+internal/catalog/    table schemas, stored in their own B+ tree
 internal/btree/      B+ tree: nodes, splits, cursor
-internal/storage/    pager and page cache
-internal/txn/        write-ahead log (phase 7)
+internal/storage/    pager, page cache, transactions and crash recovery
+internal/txn/        write-ahead log: record format, append, replay
 ```

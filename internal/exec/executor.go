@@ -211,7 +211,10 @@ func (db *DB) update(st *ast.Update) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, c := range changes {
+	for i, c := range changes {
+		if err := db.beforeChange(i); err != nil {
+			return nil, err
+		}
 		if err := tree.Update(c.key, c.row); err != nil {
 			return nil, fmt.Errorf("update %s: %w", s.Name, err)
 		}
@@ -238,12 +241,24 @@ func (db *DB) delete(st *ast.Delete) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, k := range keys {
+	for i, k := range keys {
+		if err := db.beforeChange(i); err != nil {
+			return nil, err
+		}
 		if err := tree.Delete(k); err != nil {
 			return nil, fmt.Errorf("delete from %s: %w", s.Name, err)
 		}
 	}
 	return &Result{Message: fmt.Sprintf("Deleted %s.", rowCount(len(keys))), Plan: p}, nil
+}
+
+// beforeChange runs the test hook, if any, before UPDATE or DELETE
+// changes its i-th row (counting from 0).
+func (db *DB) beforeChange(i int) error {
+	if db.changeHook == nil {
+		return nil
+	}
+	return db.changeHook(i)
 }
 
 func rowCount(n int) string {

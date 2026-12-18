@@ -149,7 +149,8 @@ func TestErrorsKeepREPLRunning(t *testing.T) {
 		{"unknown table", "DROP TABLE nope", "Error: no such table: nope"},
 		{"bad schema", "CREATE TABLE u (id INT)", "Error: table u needs a PRIMARY KEY: invalid table definition"},
 		{"existing table", createUsers, "Error: table already exists: users"},
-		{"statement not supported yet", "BEGIN", "Error: BEGIN: not supported yet"},
+		{"commit without begin", "COMMIT", "Error: no open transaction"},
+		{"rollback without begin", "ROLLBACK", "Error: no open transaction"},
 		{"executor error", "INSERT INTO users VALUES (3000000000, 'x')", "Error: integer out of range: 3000000000"},
 		{"duplicate primary key", "INSERT INTO users VALUES (1, 'a')", "Error: primary key 1 in users: duplicate key"},
 		{"unknown meta command", ".foo", `Error: unrecognized meta command ".foo"`},
@@ -269,5 +270,41 @@ func TestQueryOutput(t *testing.T) {
 				t.Errorf("\n got: %q\nwant: %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestTransactions(t *testing.T) {
+	input := createUsers + "\n" +
+		"BEGIN\n" +
+		"INSERT INTO users VALUES (1, 'gone')\n" +
+		"BEGIN\n" +
+		"ROLLBACK\n" +
+		"SELECT * FROM users\n" +
+		"BEGIN\n" +
+		"INSERT INTO users VALUES (2, 'kept')\n" +
+		"INSERT INTO users VALUES (2, 'dup')\n" +
+		"BEGIN\n" +
+		"INSERT INTO users VALUES (3, 'kept')\n" +
+		"COMMIT\n" +
+		"SELECT id FROM users\n" +
+		".exit\n"
+	want := session(
+		"Created table users.\n",
+		"Transaction started.\n",
+		"Inserted 1 row.\n",
+		"Error: transaction already open\n",
+		"Rolled back.\n",
+		" id | name\n----+------\n(0 rows)\n",
+		"Transaction started.\n",
+		"Inserted 1 row.\n",
+		"Error: primary key 2 in users: duplicate key (transaction rolled back)\n",
+		"Transaction started.\n",
+		"Inserted 1 row.\n",
+		"Committed.\n",
+		" id\n----\n  3\n(1 row)\n",
+		"",
+	)
+	if got := run(t, input); got != want {
+		t.Errorf("\n got: %q\nwant: %q", got, want)
 	}
 }
