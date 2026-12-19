@@ -309,6 +309,53 @@ func TestTransactions(t *testing.T) {
 	}
 }
 
+// An open transaction when the session ends is rolled back with a warning,
+// by .exit and by the end of the input alike, and the rollback really
+// happened: a reopened database doesn't have the row.
+func TestExitWithOpenTransaction(t *testing.T) {
+	const warning = "Warning: the open transaction was rolled back; end it with COMMIT to keep its changes.\n"
+	tests := []struct {
+		name, end, tail string
+	}{
+		{"exit", ".exit\n", warning},
+		{"end of input", "", "\n" + warning},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.db")
+			db, err := exec.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			input := createUsers + "\nBEGIN\nINSERT INTO users VALUES (1, 'lost')\n" + tt.end
+			var out strings.Builder
+			if err := Run(strings.NewReader(input), &out, db); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close: %v", err)
+			}
+			want := session("Created table users.\n", "Transaction started.\n", "Inserted 1 row.\n", tt.tail)
+			if got := out.String(); got != want {
+				t.Errorf("\n got: %q\nwant: %q", got, want)
+			}
+
+			db, err = exec.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			out.Reset()
+			if err := Run(strings.NewReader("SELECT * FROM users\n"), &out, db); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "(0 rows)") {
+				t.Errorf("after reopen: %q, want (0 rows)", out.String())
+			}
+		})
+	}
+}
+
 func TestIndexAndExplain(t *testing.T) {
 	input := createUsers + "\n" +
 		"INSERT INTO users VALUES (1, 'alice')\n" +

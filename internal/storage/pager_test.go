@@ -17,12 +17,16 @@ func dbPath(t *testing.T) string {
 	return filepath.Join(t.TempDir(), "test.db")
 }
 
+// mustOpen opens a pager that is closed when the test ends, even if it
+// fails first: on Windows an open file would make t.TempDir's cleanup fail
+// and hide the real failure. Closing twice is harmless (ErrClosed).
 func mustOpen(t *testing.T, path string) *Pager {
 	t.Helper()
 	p, err := Open(path)
 	if err != nil {
 		t.Fatalf("Open(%s): %v", path, err)
 	}
+	t.Cleanup(func() { p.Close() })
 	return p
 }
 

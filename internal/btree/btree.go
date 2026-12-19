@@ -29,7 +29,7 @@ var leafCapacityOverride int
 
 // BTree is a B+ tree of fixed-size values keyed by uint64, stored in pages
 // of a pager. The tree doesn't record its own value size: whoever opens it
-// supplies it (the users table knows its row size).
+// supplies it (the catalog knows each table's row size).
 //
 // There are no parent pointers in the pages. Code that needs a node's
 // parent (splitting) records the nodes it passed on the way down from the

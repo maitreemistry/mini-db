@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -240,7 +241,7 @@ func TestCreateTableValidation(t *testing.T) {
 		{"negative TEXT size", "t", []Column{id, text("a", -3)}, "id", "TEXT size must be at least 1"},
 		{"row at max 1354", "t", []Column{id, text("a", 1346)}, "id", ""},
 		{"row 1355", "t", []Column{id, text("a", 1347)}, "id", "row size 1355 bytes exceeds the max 1354"},
-		{"huge TEXT size", "t", []Column{id, text("a", 1<<40)}, "id", "larger than the max row size"},
+		{"huge TEXT size", "t", []Column{id, text("a", math.MaxInt)}, "id", "larger than the max row size"},
 		{"no primary key", "t", []Column{id}, "", "needs a PRIMARY KEY"},
 		{"pk not a column", "t", []Column{id}, "nope", "PRIMARY KEY column nope is not a column"},
 		{"pk is TEXT", "t", []Column{id, text("name", 5)}, "name", "PRIMARY KEY column name must be INT"},

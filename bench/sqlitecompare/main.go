@@ -130,11 +130,18 @@ func ms(d time.Duration) string {
 func main() {
 	rows := flag.Int("rows", 100_000, "rows to load")
 	flag.Parse()
-
-	dir, err := os.MkdirTemp("", "minidb-compare-")
-	if err != nil {
+	if err := run(*rows); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+}
+
+// run does the work, so that its deferred cleanup (deleting the temporary
+// databases) runs even when a workload fails: os.Exit in main skips defers.
+func run(rows int) error {
+	dir, err := os.MkdirTemp("", "minidb-compare-")
+	if err != nil {
+		return err
 	}
 	defer os.RemoveAll(dir)
 	miniPath := filepath.Join(dir, "minidb.db")
@@ -145,16 +152,14 @@ func main() {
 	var startup time.Duration
 	if haveSQLite {
 		if _, err := runSQLite(litePath, []string{"PRAGMA journal_mode=WAL;"}); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return err
 		}
 		// Process start-up, best of five, subtracted from every run.
 		startup = time.Hour
 		for range 5 {
 			d, err := runSQLite(litePath, nil)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
+				return err
 			}
 			startup = min(startup, d)
 		}
@@ -162,11 +167,10 @@ func main() {
 
 	fmt.Println("| Workload | minidb | SQLite | minidb / SQLite |")
 	fmt.Println("|---|---:|---:|---:|")
-	for _, w := range workloads(*rows) {
+	for _, w := range workloads(rows) {
 		md, err := runMinidb(miniPath, w.stmts)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "minidb:", err)
-			os.Exit(1)
+			return fmt.Errorf("minidb: %w", err)
 		}
 		if !haveSQLite {
 			fmt.Printf("| %s | %s | (sqlite3 not installed) | |\n", w.name, ms(md))
@@ -174,8 +178,7 @@ func main() {
 		}
 		sd, err := runSQLite(litePath, w.stmts)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return err
 		}
 		sd = max(sd-startup, time.Microsecond)
 		fmt.Printf("| %s | %s | %s | %.1fx |\n", w.name, ms(md), ms(sd), float64(md)/float64(sd))
@@ -187,4 +190,5 @@ func main() {
 		}
 		fmt.Printf("\nSQLite %s; its start-up time (%s) is subtracted from each SQLite run.\n", version, ms(startup))
 	}
+	return nil
 }

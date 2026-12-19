@@ -8,6 +8,7 @@ import (
 
 	"minidb/internal/exec"
 	"minidb/internal/sql"
+	"minidb/internal/sql/ast"
 )
 
 // Prompt is printed before reading each command.
@@ -44,6 +45,11 @@ Meta commands:
 //
 // Command errors are printed and the loop continues; Run itself only
 // returns an error if reading the input fails.
+//
+// A transaction still open when Run ends (BEGIN without COMMIT, then
+// .exit or the end of the input) is rolled back, with a warning: closing
+// the database would roll it back anyway, and silently losing the
+// changes would be a nasty surprise.
 func Run(in io.Reader, out io.Writer, db *exec.DB) error {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 0, 4096), maxLineBytes)
@@ -54,6 +60,7 @@ func Run(in io.Reader, out io.Writer, db *exec.DB) error {
 			// End of input (or a read error). Finish the prompt's line so the
 			// shell prompt doesn't end up after "minidb> ".
 			fmt.Fprintln(out)
+			rollbackOpenTxn(out, db)
 			return scanner.Err()
 		}
 		// TrimSpace removes the '\r' of Windows "\r\n" line endings, as well
@@ -63,6 +70,7 @@ func Run(in io.Reader, out io.Writer, db *exec.DB) error {
 			continue
 		}
 		if line == ".exit" {
+			rollbackOpenTxn(out, db)
 			return nil
 		}
 		var err error
@@ -75,6 +83,18 @@ func Run(in io.Reader, out io.Writer, db *exec.DB) error {
 			fmt.Fprintf(out, "Error: %v\n", err)
 		}
 	}
+}
+
+// rollbackOpenTxn rolls back an open transaction and says so.
+func rollbackOpenTxn(out io.Writer, db *exec.DB) {
+	if !db.InTxn() {
+		return
+	}
+	if _, err := db.Execute(&ast.Rollback{}); err != nil {
+		fmt.Fprintf(out, "Error: rolling back the open transaction: %v\n", err)
+		return
+	}
+	fmt.Fprintln(out, "Warning: the open transaction was rolled back; end it with COMMIT to keep its changes.")
 }
 
 // statement parses and runs one SQL statement.
