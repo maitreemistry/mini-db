@@ -55,7 +55,7 @@ func Open(p *storage.Pager) (*Catalog, error) {
 }
 
 // Reload rebuilds the cache from the catalog tree. Open uses it, and after
-// a rollback (Phase 7) it brings the cache back in line with the restored
+// a rollback it brings the cache back in line with the restored
 // pages.
 func (c *Catalog) Reload() error {
 	tables := map[string]*TableSchema{}

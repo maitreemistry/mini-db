@@ -53,6 +53,10 @@ func Open(path string) (*DB, error) {
 	return &DB{pager: p, catalog: c}, nil
 }
 
+// InTxn reports whether an explicit transaction (BEGIN without COMMIT or
+// ROLLBACK yet) is open.
+func (db *DB) InTxn() bool { return db.pager.InTxn() }
+
 // Close closes the database. An open transaction is rolled back, as if
 // the program had stopped; everything committed is checkpointed into the
 // .db file.
