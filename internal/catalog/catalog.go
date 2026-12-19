@@ -10,7 +10,7 @@ import (
 	"minidb/internal/storage"
 )
 
-// Catalog records every table (and, from Phase 8, index) in the database.
+// Catalog records every table and index in the database.
 //
 // The catalog is itself a B+ tree, keyed by object id, whose root page is
 // stored in the page-0 header. It's the only storage: the maps below are
@@ -89,6 +89,19 @@ func (c *Catalog) Reload() error {
 			indexes[name] = index
 		}
 	}
+	// Indexes are checked once every table is loaded: an index row can
+	// come before its table's row (ids are reused after a drop).
+	byID := map[uint64]*TableSchema{}
+	for _, t := range tables {
+		byID[t.ID] = t
+	}
+	for _, ix := range indexes {
+		t := byID[ix.TableID]
+		if t == nil || ix.Column >= len(t.Columns) || ix.Column == t.PK {
+			return fmt.Errorf("load catalog: index %s has table id %d, column %d: %w",
+				ix.Name, ix.TableID, ix.Column, ErrCorrupt)
+		}
+	}
 	c.tables, c.indexes = tables, indexes
 	return nil
 }
@@ -108,6 +121,65 @@ func (c *Catalog) Tables() []*TableSchema {
 		out = append(out, c.tables[name])
 	}
 	return out
+}
+
+// Indexes returns the indexes of the named table, sorted by name.
+func (c *Catalog) Indexes(table string) []*IndexSchema {
+	t := c.tables[table]
+	if t == nil {
+		return nil
+	}
+	var out []*IndexSchema
+	for _, name := range slices.Sorted(maps.Keys(c.indexes)) {
+		if ix := c.indexes[name]; ix.TableID == t.ID {
+			out = append(out, ix)
+		}
+	}
+	return out
+}
+
+// CreateIndex validates and records a new index on table.column, and
+// creates its empty B+ tree. Filling it from the table's existing rows is
+// the caller's job: the catalog doesn't know how rows are encoded.
+func (c *Catalog) CreateIndex(name, table, column string) (*IndexSchema, error) {
+	bad := func(format string, args ...any) (*IndexSchema, error) {
+		return nil, fmt.Errorf("%s: %w", fmt.Sprintf(format, args...), ErrBadIndex)
+	}
+	if name == "" {
+		return bad("index name is empty")
+	}
+	if len(name) > MaxObjectNameLen {
+		return bad("index name is %d bytes, max %d", len(name), MaxObjectNameLen)
+	}
+	if c.indexes[name] != nil {
+		return nil, fmt.Errorf("%w: %s", ErrIndexExists, name)
+	}
+	if c.tables[name] != nil {
+		return nil, fmt.Errorf("%w: %s is the name of a table", ErrIndexExists, name)
+	}
+	t, err := c.Table(table)
+	if err != nil {
+		return nil, err
+	}
+	col := t.ColumnIndex(column)
+	if col < 0 {
+		return bad("no column %s in table %s", column, table)
+	}
+	// The table's own tree is already ordered by the primary key, so an
+	// index on it would only duplicate that tree.
+	if col == t.PK {
+		return bad("%s is the primary key of %s, which needs no index", column, table)
+	}
+	root, err := btree.Create(c.pager)
+	if err != nil {
+		return nil, fmt.Errorf("create index %s: %w", name, err)
+	}
+	ix := &IndexSchema{ID: c.nextID(), Name: name, Root: root, TableID: t.ID, Column: col}
+	if err := c.tree.Insert(ix.ID, encodeIndex(ix)); err != nil {
+		return nil, fmt.Errorf("create index %s: %w", name, err)
+	}
+	c.indexes[name] = ix
+	return ix, nil
 }
 
 // nextID returns the id for a new object: the largest existing id + 1.

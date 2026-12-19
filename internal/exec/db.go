@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"strings"
 
 	"minidb/internal/btree"
 	"minidb/internal/catalog"
@@ -150,12 +151,24 @@ func (db *DB) run(stmt ast.Statement) (*Result, error) {
 		return &Result{Message: "Dropped table " + s.Name + "."}, nil
 	case *ast.Insert:
 		return db.insert(s)
+	case *ast.CreateIndex:
+		return db.createIndex(s)
 	case *ast.Select:
-		return db.selectRows(s)
+		return db.selectRows(s, false)
 	case *ast.Update:
-		return db.update(s)
+		return db.update(s, false)
 	case *ast.Delete:
-		return db.delete(s)
+		return db.delete(s, false)
+	case *ast.Explain:
+		switch inner := s.Stmt.(type) {
+		case *ast.Select:
+			return db.selectRows(inner, true)
+		case *ast.Update:
+			return db.update(inner, true)
+		case *ast.Delete:
+			return db.delete(inner, true)
+		}
+		return nil, fmt.Errorf("can't EXPLAIN %T", s.Stmt)
 	}
 	return nil, fmt.Errorf("unknown statement %T", stmt)
 }
@@ -191,13 +204,18 @@ func (db *DB) Tables() []string {
 	return names
 }
 
-// Schema returns the CREATE TABLE statement of the named table.
+// Schema returns the CREATE TABLE statement of the named table, followed
+// by a CREATE INDEX statement for each of its indexes, separated by ";\n".
 func (db *DB) Schema(name string) (string, error) {
 	s, err := db.catalog.Table(name)
 	if err != nil {
 		return "", err
 	}
-	return s.SQL(), nil
+	stmts := []string{s.SQL()}
+	for _, ix := range db.catalog.Indexes(name) {
+		stmts = append(stmts, ix.SQL(s))
+	}
+	return strings.Join(stmts, ";\n"), nil
 }
 
 // openTree opens the B+ tree that holds a table's rows.

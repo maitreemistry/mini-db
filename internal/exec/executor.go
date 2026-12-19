@@ -81,12 +81,24 @@ func (db *DB) insert(st *ast.Insert) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	indexes, err := db.openIndexes(s)
+	if err != nil {
+		return nil, err
+	}
 	pk := row[s.PK].Int
+	// The table first: it rejects a duplicate primary key before any index
+	// changes. An index key can't be a duplicate itself, because it
+	// contains the (now known to be new) primary key.
 	if err := tree.Insert(keyOf(pk), buf); err != nil {
 		if errors.Is(err, btree.ErrDuplicateKey) {
 			return nil, fmt.Errorf("primary key %d in %s: %w", pk, s.Name, err)
 		}
 		return nil, err
+	}
+	for _, ix := range indexes {
+		if err := ix.tree.Insert(ix.key(s, row), nil); err != nil {
+			return nil, fmt.Errorf("index %s: %w", ix.schema.Name, err)
+		}
 	}
 	return &Result{Message: "Inserted 1 row."}, nil
 }
@@ -106,7 +118,14 @@ func literalValue(c catalog.Column, lit *ast.Literal) (Value, error) {
 	return Value{}, fmt.Errorf("%w: column %s is %s, got %s", ErrTypeMismatch, c.Name, c.Type, lit)
 }
 
-func (db *DB) selectRows(st *ast.Select) (*Result, error) {
+// explainResult is what EXPLAIN returns: the plan, without running it.
+func explainResult(p *Plan) (*Result, error) {
+	return &Result{Message: p.String(), Plan: p}, nil
+}
+
+// selectRows runs a SELECT, or with explain set, checks it and returns its
+// plan without reading any row. The same goes for update and delete.
+func (db *DB) selectRows(st *ast.Select, explain bool) (*Result, error) {
 	s, err := db.catalog.Table(st.Table)
 	if err != nil {
 		return nil, err
@@ -129,12 +148,16 @@ func (db *DB) selectRows(st *ast.Select) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	p := db.choosePlan(s, st.Where)
+	if explain {
+		return explainResult(p)
+	}
 
-	res := &Result{Columns: make([]string, len(proj)), Rows: []Row{}}
+	res := &Result{Columns: make([]string, len(proj)), Rows: []Row{}, Plan: p}
 	for i, ci := range proj {
 		res.Columns[i] = s.Columns[ci].Name
 	}
-	res.Plan, err = db.scan(s, st.Where, match, func(_ uint64, row Row) {
+	err = db.scan(s, p, match, func(_ uint64, row Row) {
 		out := make(Row, len(proj))
 		for i, ci := range proj {
 			out[i] = row[ci]
@@ -144,7 +167,7 @@ func (db *DB) selectRows(st *ast.Select) (*Result, error) {
 	return res, err
 }
 
-func (db *DB) update(st *ast.Update) (*Result, error) {
+func (db *DB) update(st *ast.Update, explain bool) (*Result, error) {
 	s, err := db.catalog.Table(st.Table)
 	if err != nil {
 		return nil, err
@@ -182,32 +205,56 @@ func (db *DB) update(st *ast.Update) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	p := db.choosePlan(s, st.Where)
+	if explain {
+		return explainResult(p)
+	}
+	tree, err := db.openTree(s)
+	if err != nil {
+		return nil, err
+	}
+	// Only indexes on a column the SET changes need new keys.
+	all, err := db.openIndexes(s)
+	if err != nil {
+		return nil, err
+	}
+	var indexes []openIndex
+	for _, ix := range all {
+		if seen[ix.schema.Column] {
+			indexes = append(indexes, ix)
+		}
+	}
 
 	// Collect first, change afterwards: an Update during the scan would
-	// invalidate the cursor walking the same tree.
+	// invalidate the cursor walking the same tree (and the scan may be
+	// walking an index this UPDATE changes).
 	type change struct {
-		key uint64
-		row []byte
+		key              uint64
+		row              []byte
+		oldKeys, newKeys []uint64 // per entry of indexes
 	}
 	var changes []change
 	var encErr error
-	p, err := db.scan(s, st.Where, match, func(key uint64, row Row) {
+	err = db.scan(s, p, match, func(key uint64, row Row) {
+		c := change{key: key}
+		for _, ix := range indexes {
+			c.oldKeys = append(c.oldKeys, ix.key(s, row))
+		}
 		for _, a := range sets {
 			row[a.col] = a.val
 		}
-		buf := make([]byte, s.RowSize())
-		if err := encodeRow(s, row, buf); err != nil && encErr == nil {
+		for _, ix := range indexes {
+			c.newKeys = append(c.newKeys, ix.key(s, row))
+		}
+		c.row = make([]byte, s.RowSize())
+		if err := encodeRow(s, row, c.row); err != nil && encErr == nil {
 			encErr = err
 		}
-		changes = append(changes, change{key, buf})
+		changes = append(changes, c)
 	})
 	if err == nil {
 		err = encErr
 	}
-	if err != nil {
-		return nil, err
-	}
-	tree, err := db.openTree(s)
 	if err != nil {
 		return nil, err
 	}
@@ -218,11 +265,22 @@ func (db *DB) update(st *ast.Update) (*Result, error) {
 		if err := tree.Update(c.key, c.row); err != nil {
 			return nil, fmt.Errorf("update %s: %w", s.Name, err)
 		}
+		for j, ix := range indexes {
+			if c.oldKeys[j] == c.newKeys[j] {
+				continue // same value (or a TEXT with the same hash): key unchanged
+			}
+			if err := ix.tree.Delete(c.oldKeys[j]); err != nil {
+				return nil, fmt.Errorf("index %s: remove old key of row %d: %w", ix.schema.Name, pkOf(c.key), err)
+			}
+			if err := ix.tree.Insert(c.newKeys[j], nil); err != nil {
+				return nil, fmt.Errorf("index %s: add new key of row %d: %w", ix.schema.Name, pkOf(c.key), err)
+			}
+		}
 	}
 	return &Result{Message: fmt.Sprintf("Updated %s.", rowCount(len(changes))), Plan: p}, nil
 }
 
-func (db *DB) delete(st *ast.Delete) (*Result, error) {
+func (db *DB) delete(st *ast.Delete, explain bool) (*Result, error) {
 	s, err := db.catalog.Table(st.Table)
 	if err != nil {
 		return nil, err
@@ -231,25 +289,49 @@ func (db *DB) delete(st *ast.Delete) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Collect the keys first, delete afterwards (see update).
-	var keys []uint64
-	p, err := db.scan(s, st.Where, match, func(key uint64, _ Row) { keys = append(keys, key) })
-	if err != nil {
-		return nil, err
+	p := db.choosePlan(s, st.Where)
+	if explain {
+		return explainResult(p)
 	}
 	tree, err := db.openTree(s)
 	if err != nil {
 		return nil, err
 	}
-	for i, k := range keys {
+	indexes, err := db.openIndexes(s)
+	if err != nil {
+		return nil, err
+	}
+	// Collect the keys first, delete afterwards (see update): the row's
+	// key, then its key in each index.
+	type victim struct {
+		key       uint64
+		indexKeys []uint64
+	}
+	var victims []victim
+	err = db.scan(s, p, match, func(key uint64, row Row) {
+		v := victim{key: key}
+		for _, ix := range indexes {
+			v.indexKeys = append(v.indexKeys, ix.key(s, row))
+		}
+		victims = append(victims, v)
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i, v := range victims {
 		if err := db.beforeChange(i); err != nil {
 			return nil, err
 		}
-		if err := tree.Delete(k); err != nil {
+		if err := tree.Delete(v.key); err != nil {
 			return nil, fmt.Errorf("delete from %s: %w", s.Name, err)
 		}
+		for j, ix := range indexes {
+			if err := ix.tree.Delete(v.indexKeys[j]); err != nil {
+				return nil, fmt.Errorf("index %s: remove row %d: %w", ix.schema.Name, pkOf(v.key), err)
+			}
+		}
 	}
-	return &Result{Message: fmt.Sprintf("Deleted %s.", rowCount(len(keys))), Plan: p}, nil
+	return &Result{Message: fmt.Sprintf("Deleted %s.", rowCount(len(victims))), Plan: p}, nil
 }
 
 // beforeChange runs the test hook, if any, before UPDATE or DELETE
@@ -268,20 +350,24 @@ func rowCount(n int) string {
 	return fmt.Sprintf("%d rows", n)
 }
 
-// scan reads the rows of s that the plan for where selects, in key order,
-// and calls visit for each one that match (the compiled WHERE) accepts.
-// visit gets the row's tree key and a row it may modify.
+// choosePlan picks the plan for a WHERE on table s (see plan).
+func (db *DB) choosePlan(s *catalog.TableSchema, where ast.Expr) *Plan {
+	if db.forceFullScan {
+		return &Plan{Kind: FullScan, Table: s.Name}
+	}
+	return plan(s, db.catalog.Indexes(s.Name), where)
+}
+
+// scan reads the rows of s that plan p selects, in primary key order, and
+// calls visit for each one that match (the compiled WHERE) accepts. visit
+// gets the row's tree key and a row it may modify.
 //
 // The WHERE is re-checked on every row the plan reads, whatever the plan:
 // the plan only decides which rows are read, never which rows match.
-func (db *DB) scan(s *catalog.TableSchema, where ast.Expr, match func(Row) bool, visit func(uint64, Row)) (*Plan, error) {
-	p := plan(s, where)
-	if db.forceFullScan {
-		p = &Plan{Kind: FullScan, Table: s.Name}
-	}
+func (db *DB) scan(s *catalog.TableSchema, p *Plan, match func(Row) bool, visit func(uint64, Row)) error {
 	tree, err := db.openTree(s)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	check := func(key uint64, value []byte) error {
 		row, err := decodeRow(s, value)
@@ -302,39 +388,69 @@ func (db *DB) scan(s *catalog.TableSchema, where ast.Expr, match func(Row) bool,
 		key := keyOf(p.Key)
 		value, err := tree.Get(key)
 		if errors.Is(err, btree.ErrKeyNotFound) {
-			return p, nil
+			return nil
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return p, check(key, value)
+		return check(key, value)
+	case IndexLookup:
+		// Every row whose value has this colKey lies in one key range of
+		// the index, sorted by pk. A TEXT colKey is a hash, so rows with a
+		// different value that hashes the same are in the range too: the
+		// WHERE re-check in check drops them.
+		itree, err := db.openIndexTree(p.index)
+		if err != nil {
+			return err
+		}
+		lo, hi := btree.IndexRange(p.ColKey)
+		c := itree.Cursor()
+		for err := c.Seek(lo); c.Valid() || err != nil; err = c.Next() {
+			if err != nil {
+				return err
+			}
+			if c.Key() > hi {
+				break
+			}
+			// Reading the table tree doesn't change the index tree, so the
+			// cursor stays valid.
+			key := keyOf(btree.IndexPK(c.Key()))
+			value, err := tree.Get(key)
+			if err != nil {
+				return fmt.Errorf("index %s lists row %d: %w", p.Index, pkOf(key), err)
+			}
+			if err := check(key, value); err != nil {
+				return err
+			}
+		}
+		return nil
 	case RangeScan:
 		if p.Lo > p.Hi {
-			return p, nil
+			return nil
 		}
 		c := tree.Cursor()
 		for err := c.Seek(p.Lo); c.Valid() || err != nil; err = c.Next() {
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if c.Key() > p.Hi {
 				break // keys come in order: nothing further can be in range
 			}
 			if err := check(c.Key(), c.Value()); err != nil {
-				return nil, err
+				return err
 			}
 		}
-		return p, nil
+		return nil
 	default:
 		c := tree.Cursor()
 		for err := c.First(); c.Valid() || err != nil; err = c.Next() {
 			if err != nil {
-				return nil, err
+				return err
 			}
 			if err := check(c.Key(), c.Value()); err != nil {
-				return nil, err
+				return err
 			}
 		}
-		return p, nil
+		return nil
 	}
 }

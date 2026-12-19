@@ -143,7 +143,7 @@ func TestErrorsKeepREPLRunning(t *testing.T) {
 		command string
 		wantErr string
 	}{
-		{"parse error", "SELEC * FROM t", `Error: line 1, column 1: expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, BEGIN, COMMIT or ROLLBACK), found identifier "selec"`},
+		{"parse error", "SELEC * FROM t", `Error: line 1, column 1: expected a statement (SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, EXPLAIN, BEGIN, COMMIT or ROLLBACK), found identifier "selec"`},
 		{"parse error position", "SELECT * FORM t", `Error: line 1, column 10: expected FROM, found identifier "form"`},
 		{"unterminated string", "SELECT * FROM t WHERE a = 'x", "Error: line 1, column 27: expected a closing ' for the string starting here, found end of input"},
 		{"unknown table", "DROP TABLE nope", "Error: no such table: nope"},
@@ -302,6 +302,38 @@ func TestTransactions(t *testing.T) {
 		"Inserted 1 row.\n",
 		"Committed.\n",
 		" id\n----\n  3\n(1 row)\n",
+		"",
+	)
+	if got := run(t, input); got != want {
+		t.Errorf("\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestIndexAndExplain(t *testing.T) {
+	input := createUsers + "\n" +
+		"INSERT INTO users VALUES (1, 'alice')\n" +
+		"INSERT INTO users VALUES (2, 'bob')\n" +
+		"EXPLAIN SELECT * FROM users WHERE name = 'bob'\n" +
+		"CREATE INDEX idx_name ON users (name)\n" +
+		"EXPLAIN SELECT * FROM users WHERE name = 'bob'\n" +
+		"EXPLAIN DELETE FROM users WHERE id = 1\n" +
+		"SELECT id FROM users WHERE name = 'bob'\n" +
+		".schema users\n" +
+		"CREATE INDEX bad ON users (id)\n" +
+		"EXPLAIN INSERT INTO users VALUES (3, 'c')\n" +
+		".exit\n"
+	want := session(
+		"Created table users.\n",
+		"Inserted 1 row.\n",
+		"Inserted 1 row.\n",
+		"FULL SCAN users\n",
+		"Created index idx_name on users (2 rows).\n",
+		"INDEX LOOKUP idx_name (name = 'bob')\n",
+		"POINT LOOKUP users (id = 1)\n",
+		" id\n----\n  2\n(1 row)\n",
+		"CREATE TABLE users (id INT, name TEXT(32), PRIMARY KEY (id));\nCREATE INDEX idx_name ON users (name);\n",
+		"Error: id is the primary key of users, which needs no index: invalid index definition\n",
+		"Error: line 1, column 9: expected SELECT, UPDATE or DELETE after EXPLAIN, found keyword INSERT\n",
 		"",
 	)
 	if got := run(t, input); got != want {
