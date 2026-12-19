@@ -34,10 +34,13 @@ Rolled back.
 - **SQL**: `CREATE TABLE`, `CREATE INDEX`, `DROP TABLE`, `INSERT`, `SELECT` with projection and `WHERE`, `UPDATE`, `DELETE`, `EXPLAIN`, `BEGIN` / `COMMIT` / `ROLLBACK`. Errors give a line and column.
 - **A query planner** that picks a point lookup, a secondary-index lookup, a primary-key range scan or a full scan. It can read extra rows but never skips one: the full `WHERE` is re-checked on every row it reads.
 - **Transactions and crash recovery**: before-images for rollback, a write-ahead log with per-transaction CRC32 checksums, fsync before a commit is reported, and recovery that replays only complete transactions.
-- **Tested layer by layer**: 155 test functions (657 with subtests), including crash tests that cut the log at every byte and flip every byte, a parser fuzz test, and checks that 3,000 random queries return the same rows whatever plan the planner picks.
+- **Tested layer by layer**: 156 test functions (660 with subtests), including crash tests that cut the log at every byte and flip every byte, a parser fuzz test, and checks that 3,000 random queries return the same rows whatever plan the planner picks.
+
+> **📖 Full documentation:** [DOCUMENTATION.md](DOCUMENTATION.md) is the complete reference. It covers installation, the REPL and every meta command, the full SQL syntax and grammar, transactions, query planning and `EXPLAIN`, indexes, limits, every error message, files and backups, the on-disk formats and the Go API.
 
 ## Contents
 
+- [Full documentation (DOCUMENTATION.md)](DOCUMENTATION.md)
 - [Why this project exists](#why-this-project-exists)
 - [Architecture](#architecture)
 - [Storage format](#storage-format)
@@ -247,6 +250,8 @@ Type errors, out-of-range integers and non-boolean conditions are rejected befor
 
 ## Supported SQL
 
+A summary. The complete syntax, rules, examples and error messages for every statement are in the [SQL reference](DOCUMENTATION.md#9-sql-statements) in DOCUMENTATION.md.
+
 ```
 CREATE TABLE name (column INT | TEXT[(n)], ..., PRIMARY KEY (column))
 CREATE INDEX name ON table (column)
@@ -340,7 +345,7 @@ go build -o minidb.exe ./cmd/minidb
 .\minidb.exe test.db
 ```
 
-`go run ./cmd/minidb test.db` also works on every platform. The database is the file you name (`test.db`), and while it is open there is also a write-ahead log next to it (`test.db-wal`). Type `.help` for the commands and `.exit` to quit.
+`go run ./cmd/minidb test.db` also works on every platform. The database is the file you name (`test.db`), and while it is open there is also a write-ahead log next to it (`test.db-wal`). Type `.help` for the commands and `.exit` to quit. See [DOCUMENTATION.md](DOCUMENTATION.md) for a guided [quick start](DOCUMENTATION.md#3-quick-start) and the [REPL reference](DOCUMENTATION.md#5-the-repl).
 
 On Windows with **Smart App Control** turned on, newly built unsigned programs are blocked, and that includes the binaries `go run` and `go test` build. The message is `An Application Control policy has blocked this file`. Build and run under WSL instead, or turn Smart App Control off.
 
